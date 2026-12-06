@@ -40,8 +40,10 @@ import androidx.compose.runtime.saveable.rememberSaveableStateHolder
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.alpha
+import androidx.compose.ui.hapticfeedback.HapticFeedbackType
 import androidx.compose.ui.input.pointer.pointerInput
 import androidx.compose.ui.platform.LocalDensity
+import androidx.compose.ui.platform.LocalHapticFeedback
 import androidx.compose.ui.platform.LocalViewConfiguration
 import androidx.compose.ui.res.stringResource
 import androidx.compose.ui.semantics.contentDescription
@@ -58,7 +60,9 @@ import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.launch
 import com.podcasty.app.R
 import com.podcasty.app.asr.LiveCaptionUiState
+import com.podcasty.app.database.HighlightCollectionItemEntity
 import com.podcasty.app.domain.Episode
+import com.podcasty.app.domain.MediaContentType
 import com.podcasty.app.domain.PlaybackQueueSnapshot
 import com.podcasty.app.domain.PlaybackState
 import com.podcasty.app.domain.RepeatMode
@@ -69,6 +73,17 @@ import com.podcasty.app.domain.durationMsOrZero
 import com.podcasty.app.domain.itemOrNull
 import com.podcasty.app.domain.playbackSpeedOrDefault
 import com.podcasty.app.domain.positionMsOrZero
+import com.podcasty.app.highlights.AbRepeatState
+import com.podcasty.app.highlights.HighlightCollection
+import com.podcasty.app.highlights.HighlightItemType
+import com.podcasty.app.highlights.MediaBookmark
+import com.podcasty.app.highlights.RepeatRange
+import com.podcasty.app.highlights.TimestampShareFormatter
+import com.podcasty.app.highlights.TimestampedNote
+import com.podcasty.app.highlights.TranscriptQuote
+import com.podcasty.app.highlights.UnifiedHighlightItem
+import com.podcasty.app.highlights.generateDefaultBookmarkTitle
+import com.podcasty.app.highlights.toUnifiedItem
 import com.podcasty.app.transcript.TranscriptDocument
 import com.podcasty.app.ui.components.EpisodeContextBottomSheetRequest
 import kotlin.math.roundToInt
@@ -88,6 +103,39 @@ fun FullScreenPlayer(
     skipBackwardSeconds: Int = 15,
     skipForwardSeconds: Int = 30,
     livingArtworkBackground: Boolean = true,
+    animatedArtworkEnabled: Boolean = true,
+    playerBackgroundMode: String = "immersive_blur",
+    backgroundBlurIntensity: Float = 1.0f,
+    backgroundBrightness: Float = 1.0f,
+    backgroundMotionIntensity: Float = 1.0f,
+    backgroundSaturation: Float = 1.15f,
+    lyricsDisplayMode: String = "word",
+    lyricsBlurEnabled: Boolean = true,
+    lyricsAlignment: String = "start",
+    lyricsSyncOffsetMs: Int = 0,
+    showApproximateWordSync: Boolean = false,
+    showLockScreenLyrics: Boolean = false,
+    onLyricsSyncOffsetChanged: ((Int) -> Unit)? = null,
+    onToggleApproximateWordSync: ((Boolean) -> Unit)? = null,
+    onLyricsDisplayModeChanged: (String) -> Unit = {},
+    onLyricsBlurEnabledChanged: (Boolean) -> Unit = {},
+    onLyricsAlignmentChanged: (String) -> Unit = {},
+    onAutoScrollLyricsChanged: (Boolean) -> Unit = {},
+    onAutoSyncLyricsChanged: (Boolean) -> Unit = {},
+    onKeepScreenOnChanged: (Boolean) -> Unit = {},
+    onShowLockScreenLyricsChanged: (Boolean) -> Unit = {},
+    onPlayerBackgroundModeChanged: (String) -> Unit = {},
+    onAnimatedArtworkChanged: (Boolean) -> Unit = {},
+    onLivingArtworkChanged: (Boolean) -> Unit = {},
+    onBackgroundBlurIntensityChanged: (Float) -> Unit = {},
+    onBackgroundBrightnessChanged: (Float) -> Unit = {},
+    onBackgroundMotionIntensityChanged: (Float) -> Unit = {},
+    onBackgroundSaturationChanged: (Float) -> Unit = {},
+    onResetBackgroundAppearance: () -> Unit = {},
+    onResetLyricsAppearance: () -> Unit = {},
+    onRefreshLyricsForEpisode: (Episode) -> Unit = {},
+    onSaveEditedLyricsForEpisode: (Episode, String) -> Unit = { _, _ -> },
+    onExportLyricsForEpisode: (Episode, String) -> Unit = { _, _ -> },
     secondaryControls: List<String> = com.podcasty.app.data.DefaultPlayerSecondaryControls,
     showSpeedBadge: Boolean = true,
     keepScreenOnForTranscript: Boolean = false,
@@ -127,6 +175,9 @@ fun FullScreenPlayer(
     onShuffleChange: (Boolean) -> Unit = {},
     onRepeatModeChange: (RepeatMode) -> Unit = {},
     onOpenQueueManager: () -> Unit = {},
+    onSwitchQueueDomain: (MediaContentType) -> Unit = {},
+    onOpenTranscriptWordSearch: (searchAllEpisodes: Boolean) -> Unit = {},
+    highlightedSearchTerm: String? = null,
     isSaved: Boolean = false,
     onSaveToggle: (String, Boolean) -> Unit = { _, _ -> },
     onDownloadToggle: (String, Boolean) -> Unit = { _, _ -> },
@@ -135,6 +186,67 @@ fun FullScreenPlayer(
     onEpisodeGoToPodcast: (String) -> Unit = {},
     onEpisodeGoToHost: (String) -> Unit = {},
     onOpenEqualizer: () -> Unit = {},
+    abRepeatState: AbRepeatState = AbRepeatState(),
+    episodeBookmarks: List<MediaBookmark> = emptyList(),
+    episodeNotes: List<TimestampedNote> = emptyList(),
+    episodeQuotes: List<TranscriptQuote> = emptyList(),
+    episodeRepeatRanges: List<RepeatRange> = emptyList(),
+    allUnifiedHighlights: List<UnifiedHighlightItem> = emptyList(),
+    highlightCollections: List<HighlightCollection> = emptyList(),
+    highlightCollectionItems: List<HighlightCollectionItemEntity> = emptyList(),
+    draftNote: TimestampedNote? = null,
+    onQuickAddBookmark: (Episode, Long, String?) -> Unit = { _, _, _ -> },
+    onSaveBookmark: (
+        episode: Episode,
+        positionMs: Long,
+        endPositionMs: Long?,
+        title: String,
+        description: String,
+        tags: List<String>,
+        colorHex: String,
+        existingId: String?,
+    ) -> Unit = { _, _, _, _, _, _, _, _ -> },
+    onDeleteBookmark: (String) -> Unit = {},
+    onSaveNote: (
+        episode: Episode,
+        startPositionMs: Long,
+        endPositionMs: Long?,
+        title: String,
+        content: String,
+        tags: List<String>,
+        category: String,
+        colorHex: String,
+        isPinned: Boolean,
+        isDraft: Boolean,
+        existingId: String?,
+    ) -> Unit = { _, _, _, _, _, _, _, _, _, _, _ -> },
+    onDiscardDraftNote: (String) -> Unit = {},
+    onDuplicateNote: (String) -> Unit = {},
+    onTogglePinNote: (String) -> Unit = {},
+    onDeleteNote: (String) -> Unit = {},
+    onSaveQuote: (Episode, Long, Long, String, String?) -> Unit = { _, _, _, _, _ -> },
+    onDeleteQuote: (String) -> Unit = {},
+    onSetAbPointA: (Long?) -> Unit = {},
+    onSetAbPointB: (Long?) -> Unit = {},
+    onConfigureAbRepeat: (
+        startMs: Long,
+        endMs: Long,
+        label: String,
+        repeatCountTarget: Int,
+        loopDelayMs: Long,
+        speed: Float?,
+        seekToStart: Boolean,
+    ) -> Unit = { _, _, _, _, _, _, _ -> },
+    onUpdateAbRepeatSettings: (Int?, Long?, Boolean?) -> Unit = { _, _, _ -> },
+    onSaveRepeatRange: (Episode, Long, Long, String, Int, Long, Float) -> Unit = { _, _, _, _, _, _, _ -> },
+    onDeleteRepeatRange: (String) -> Unit = {},
+    onClearAbRepeat: () -> Unit = {},
+    onCreateOrUpdateHighlightCollection: (String, String, String, String?) -> Unit = { _, _, _, _ -> },
+    onTogglePinHighlightCollection: (String) -> Unit = {},
+    onDeleteHighlightCollection: (String) -> Unit = {},
+    onToggleItemInHighlightCollection: (String, HighlightItemType, String, Boolean) -> Unit = { _, _, _, _ -> },
+    onShareText: (String, String) -> Unit = { _, _ -> },
+    onSaveExportFile: (String, String, String) -> Unit = { _, _, _ -> },
     onEpisodeContextBottomSheet: (EpisodeContextBottomSheetRequest) -> Unit = {},
     onCloseFullscreenThen: ((() -> Unit) -> Unit) = { action -> action() },
     onOpenMediaOutputSwitcher: () -> Unit,
@@ -194,6 +306,25 @@ fun FullScreenPlayer(
     var isEpisodeContextMenuExpanded by remember(item.episodeId) { mutableStateOf(false) }
     var speedSheetVisible by remember { mutableStateOf(false) }
     var sleepTimerSheetVisible by remember { mutableStateOf(false) }
+    var lyricsOptionsSheetVisible by remember { mutableStateOf(false) }
+    var bookmarkSheetVisible by remember { mutableStateOf(false) }
+    var editingBookmark by remember { mutableStateOf<MediaBookmark?>(null) }
+    var bookmarkInitialPositionMs by remember { mutableLongStateOf(0L) }
+    var noteSheetVisible by remember { mutableStateOf(false) }
+    var editingNote by remember { mutableStateOf<TimestampedNote?>(null) }
+    var noteInitialStartMs by remember { mutableLongStateOf(0L) }
+    var noteInitialEndMs by remember { mutableStateOf<Long?>(null) }
+    var noteInitialSeedText by remember { mutableStateOf<String?>(null) }
+    var abRepeatSheetVisible by remember { mutableStateOf(false) }
+    var highlightsBrowserVisible by remember { mutableStateOf(false) }
+    var highlightsBrowserFilter by remember { mutableStateOf<HighlightItemType?>(null) }
+    var collectionsSheetVisible by remember { mutableStateOf(false) }
+    var targetItemForCollection by remember { mutableStateOf<UnifiedHighlightItem?>(null) }
+    var exportSheetVisible by remember { mutableStateOf(false) }
+    var exportSheetInitialCollection by remember { mutableStateOf<HighlightCollection?>(null) }
+    var highlightedQuoteId by remember(item.episodeId) { mutableStateOf<String?>(null) }
+    val hapticFeedback = LocalHapticFeedback.current
+    val bookmarkPositionsMs = remember(episodeBookmarks) { episodeBookmarks.map { it.positionMs } }
     val window = LocalActivity.current?.window
     val isPanelOpen = selectedPanel != null
     var isQueueReordering by remember { mutableStateOf(false) }
@@ -290,27 +421,69 @@ fun FullScreenPlayer(
                     )
                 },
         ) {
+            val currentAudioUri = contextEpisode?.effectivePlaybackUri ?: item.sourceUri
+            val isLyricsOpen = displayedPanel == FullScreenPlayerPanel.Transcript
+            val activeHazeState = glassHazeState.takeIf {
+                isEpisodeContextMenuExpanded || displayedPanel == FullScreenPlayerPanel.Queue
+            }
             FullScreenPlayerBackground(
                 artwork = artwork,
+                artworkPath = item.artworkAsset,
+                audioSourceUri = currentAudioUri,
                 livingArtworkBackground = livingArtworkBackground,
+                animatedArtworkEnabled = animatedArtworkEnabled,
+                backgroundMode = playerBackgroundMode,
+                blurIntensity = backgroundBlurIntensity,
+                brightness = backgroundBrightness,
+                motionIntensity = backgroundMotionIntensity,
+                saturation = backgroundSaturation,
+                isLyricsPanelOpen = isLyricsOpen,
                 isPlaying = isPlaying,
+                isVisible = visible && expansionProgress.value > 0.1f,
                 showArtwork = layoutMode == PlayerLayoutMode.Square && selectedPanel == null,
                 modifier = Modifier
                     .fillMaxSize()
-                    .then(if (glassHazeState == null) Modifier else Modifier.hazeSource(glassHazeState)),
+                    .then(if (activeHazeState == null) Modifier else Modifier.hazeSource(activeHazeState)),
             )
+
+            val fallbackEpisode = remember(item, contextEpisode) {
+                contextEpisode ?: Episode(
+                    id = item.episodeId,
+                    podcastId = item.podcastId,
+                    podcastTitle = item.podcastTitle,
+                    hostId = item.hostId,
+                    hostName = item.hostName,
+                    categoryId = "",
+                    categoryName = "",
+                    episodeNumber = 1,
+                    title = item.title,
+                    summary = "",
+                    artworkAsset = item.artworkAsset,
+                    audioAsset = item.audioAsset,
+                    durationMs = item.durationMs,
+                    playbackPositionMs = 0L,
+                    isPlayed = false,
+                    isSaved = false,
+                    isDownloaded = false,
+                    fileSizeBytes = 0L,
+                    playCount = 0,
+                    publishedAt = 0L,
+                    lastPlayedAt = null,
+                    transcriptLrc = null,
+                )
+            }
 
             val metadataContent: @Composable (Boolean) -> Unit = { compact ->
                 FullScreenPlayerMetadataTransition(
                     item = item,
                     displayedHorizontalSwipeOffset = displayedHorizontalSwipeOffset,
-                    hazeState = glassHazeState,
+                    hazeState = activeHazeState,
                     compact = compact,
                     showMore = layoutMode != PlayerLayoutMode.Square,
                     isSaved = isSaved,
                     onSaveToggle = onSaveToggle,
                     onDownloadToggle = onDownloadToggle,
-                    contextEpisode = contextEpisode,
+                    contextEpisode = fallbackEpisode,
                     contextMenuExpanded = isEpisodeContextMenuExpanded,
                     onContextMenuOpen = { isEpisodeContextMenuExpanded = true },
                     onContextMenuDismiss = { isEpisodeContextMenuExpanded = false },
@@ -320,6 +493,62 @@ fun FullScreenPlayer(
                     onEpisodeGoToPodcast = onEpisodeGoToPodcast,
                     onEpisodeGoToHost = onEpisodeGoToHost,
                     onOpenEqualizer = onOpenEqualizer,
+                    onOpenLyricsOptions = { lyricsOptionsSheetVisible = true },
+                    isLyricsPanelOpen = isLyricsOpen,
+                    lyricsWordSyncActive = lyricsDisplayMode != "line",
+                    onToggleLyricsWordSync = {
+                        onLyricsDisplayModeChanged(if (lyricsDisplayMode == "line") "word" else "line")
+                    },
+                    lyricsBlurActive = lyricsBlurEnabled,
+                    onToggleLyricsBlur = { onLyricsBlurEnabledChanged(!lyricsBlurEnabled) },
+                    animatedArtworkActive = animatedArtworkEnabled,
+                    onToggleAnimatedArtwork = { onAnimatedArtworkChanged(!animatedArtworkEnabled) },
+                    onRefreshLyrics = { onRefreshLyricsForEpisode(fallbackEpisode) },
+                    onAddBookmark = {
+                        hapticFeedback.performHapticFeedback(HapticFeedbackType.Confirm)
+                        val livePos = playbackPositionFlow?.value ?: currentPositionMs
+                        onQuickAddBookmark(fallbackEpisode, livePos, null)
+                        editingBookmark = null
+                        bookmarkInitialPositionMs = livePos
+                        bookmarkSheetVisible = true
+                    },
+                    onAddTimestampedNote = {
+                        val livePos = playbackPositionFlow?.value ?: currentPositionMs
+                        editingNote = null
+                        noteInitialStartMs = livePos
+                        noteInitialEndMs = null
+                        noteInitialSeedText = null
+                        noteSheetVisible = true
+                    },
+                    onOpenBookmarksAndNotes = {
+                        highlightsBrowserFilter = null
+                        highlightsBrowserVisible = true
+                    },
+                    onOpenAbRepeat = { abRepeatSheetVisible = true },
+                    onOpenSavedQuotes = {
+                        highlightsBrowserFilter = HighlightItemType.QUOTE
+                        highlightsBrowserVisible = true
+                    },
+                    onOpenHighlightCollections = {
+                        targetItemForCollection = null
+                        collectionsSheetVisible = true
+                    },
+                    onShareTimestamp = {
+                        val livePos = playbackPositionFlow?.value ?: currentPositionMs
+                        val payload = TimestampShareFormatter.formatTimestampShare(
+                            episode = fallbackEpisode,
+                            startPositionMs = livePos,
+                            endPositionMs = abRepeatState.takeIf { it.isActiveLoop }?.pointBMs,
+                        )
+                        onShareText(payload.subject, payload.body)
+                    },
+                    onExportNotes = {
+                        exportSheetInitialCollection = null
+                        exportSheetVisible = true
+                    },
+                    onSearchInEpisode = {
+                        onOpenTranscriptWordSearch(false)
+                    },
                     onEpisodeContextBottomSheet = onEpisodeContextBottomSheet,
                     onCloseFullscreenThen = onCloseFullscreenThen,
                 )
@@ -340,6 +569,7 @@ fun FullScreenPlayer(
                         onShuffleChange = onShuffleChange,
                         onRepeatModeChange = onRepeatModeChange,
                         onOpenQueueManager = onOpenQueueManager,
+                        onSwitchQueueDomain = onSwitchQueueDomain,
                         onSaveToggle = onSaveToggle,
                         onDownloadToggle = onDownloadToggle,
                         onEpisodeGoToPodcast = onEpisodeGoToPodcast,
@@ -365,7 +595,14 @@ fun FullScreenPlayer(
                             captionFontScale = captionFontScale,
                             autoSyncEnabled = autoSyncLyrics,
                             autoScrollEnabled = autoScrollLyrics,
+                            lyricsDisplayMode = lyricsDisplayMode,
+                            lyricsBlurEnabled = lyricsBlurEnabled,
+                            lyricsAlignment = lyricsAlignment,
                             showTranslation = showLyricsTranslation,
+                            lyricsSyncOffsetMs = lyricsSyncOffsetMs,
+                            showApproximateWordSync = showApproximateWordSync,
+                            onLyricsSyncOffsetChange = onLyricsSyncOffsetChanged,
+                            onToggleApproximateWordSync = onToggleApproximateWordSync,
                             onToggleTranslation = onToggleLyricsTranslation,
                             onFontScaleChange = onCaptionFontScaleSelected,
                             activeDocument = activeTranscriptDocument,
@@ -420,6 +657,40 @@ fun FullScreenPlayer(
                             onLinkAudioClick = contextEpisode?.takeIf { it.isYouTubeReference }?.let { ep ->
                                 { onCloseFullscreenThen { onLinkAudioForEpisode(ep) } }
                             },
+                            savedQuotes = episodeQuotes,
+                            highlightedQuoteId = highlightedQuoteId,
+                            highlightedSearchTerm = highlightedSearchTerm,
+                            onOpenTranscriptSearch = { onOpenTranscriptWordSearch(false) },
+                            onSaveQuote = { startMs, endMs, text, speaker ->
+                                onSaveQuote(fallbackEpisode, startMs, endMs, text, speaker)
+                            },
+                            onAddBookmarkAt = { posMs, text ->
+                                onQuickAddBookmark(fallbackEpisode, posMs, text.take(80))
+                            },
+                            onAddNoteAt = { startMs, endMs, text ->
+                                editingNote = null
+                                noteInitialStartMs = startMs
+                                noteInitialEndMs = endMs
+                                noteInitialSeedText = text
+                                noteSheetVisible = true
+                            },
+                            onAddQuoteToCollection = { startMs, endMs, text, speaker ->
+                                onSaveQuote(fallbackEpisode, startMs, endMs, text, speaker)
+                                targetItemForCollection = null
+                                collectionsSheetVisible = true
+                            },
+                            onShareQuoteText = { startMs, endMs, text, speaker ->
+                                val payload = TimestampShareFormatter.formatTimestampShare(
+                                    episode = fallbackEpisode,
+                                    startPositionMs = startMs,
+                                    endPositionMs = endMs,
+                                    quoteText = if (!speaker.isNullOrBlank()) "$speaker: $text" else text,
+                                )
+                                onShareText(payload.subject, payload.body)
+                            },
+                            onRepeatSection = { startMs, endMs, label ->
+                                onConfigureAbRepeat(startMs, endMs, label, 0, 0L, null, true)
+                            },
                             modifier = Modifier.fillMaxSize(),
                         )
                     }
@@ -440,7 +711,17 @@ fun FullScreenPlayer(
                             onNext = onNext,
                             swipeEnabled = visible,
                             artwork = { artworkMod ->
-                                FullScreenPlayerArtwork(artwork, artworkMod, livingArtworkBackground)
+                                FullScreenPlayerArtwork(
+                                    artwork = artwork,
+                                    modifier = artworkMod,
+                                    livingArtworkBackground = livingArtworkBackground,
+                                    artworkPath = item.artworkAsset,
+                                    audioSourceUri = currentAudioUri,
+                                    animatedArtworkEnabled = animatedArtworkEnabled,
+                                    motionIntensity = backgroundMotionIntensity,
+                                    isPlaying = isPlaying,
+                                    isVisible = visible && expansionProgress.value > 0.5f,
+                                )
                             },
                             metadata = { metadataContent(false) },
                             controls = {
@@ -482,6 +763,9 @@ fun FullScreenPlayer(
                                     onOpenSpeedSheet = { speedSheetVisible = true },
                                     onOpenSleepTimerSheet = { sleepTimerSheetVisible = true },
                                     onOpenMediaOutputSwitcher = onOpenMediaOutputSwitcher,
+                                    bookmarkPositionsMs = bookmarkPositionsMs,
+                                    abRepeatState = abRepeatState,
+                                    onOpenAbRepeatSheet = { abRepeatSheetVisible = true },
                                 )
                             },
                             panelContent = { width -> panelContent(displayedPanel, width) },
@@ -525,6 +809,9 @@ fun FullScreenPlayer(
                                         },
                                         onSeekConfirmed = { transcriptSeekPositionMs = null },
                                         onOpenSpeedSheet = { speedSheetVisible = true },
+                                        bookmarkPositionsMs = bookmarkPositionsMs,
+                                        abRepeatState = abRepeatState,
+                                        onOpenAbRepeatSheet = { abRepeatSheetVisible = true },
                                     )
                                     FullScreenPlaybackButtons(
                                         isPreparing = isPreparing,
@@ -570,7 +857,17 @@ fun FullScreenPlayer(
                             onNext = onNext,
                             onClosePanel = { selectedPanel = null },
                             artwork = { artworkMod ->
-                                FullScreenPlayerArtwork(artwork, artworkMod, livingArtworkBackground)
+                                FullScreenPlayerArtwork(
+                                    artwork = artwork,
+                                    modifier = artworkMod,
+                                    livingArtworkBackground = livingArtworkBackground,
+                                    artworkPath = item.artworkAsset,
+                                    audioSourceUri = currentAudioUri,
+                                    animatedArtworkEnabled = animatedArtworkEnabled,
+                                    motionIntensity = backgroundMotionIntensity,
+                                    isPlaying = isPlaying,
+                                    isVisible = visible && expansionProgress.value > 0.5f,
+                                )
                             },
                             metadata = metadataContent,
                             panelContent = { queuePanelWidth ->
@@ -626,6 +923,9 @@ fun FullScreenPlayer(
                                     onOpenSpeedSheet = { speedSheetVisible = true },
                                     onOpenSleepTimerSheet = { sleepTimerSheetVisible = true },
                                     onOpenMediaOutputSwitcher = onOpenMediaOutputSwitcher,
+                                    bookmarkPositionsMs = bookmarkPositionsMs,
+                                    abRepeatState = abRepeatState,
+                                    onOpenAbRepeatSheet = { abRepeatSheetVisible = true },
                                     modifier = controlsMod,
                                 )
                             },
@@ -650,6 +950,346 @@ fun FullScreenPlayer(
             onConfigureTimer = onSleepTimerConfigured,
             onFadeOutChanged = onSleepFadeOutChanged,
             onDismiss = { sleepTimerSheetVisible = false },
+        )
+    }
+    if (lyricsOptionsSheetVisible) {
+        val rawLyricsText = remember(contextEpisode?.transcriptLrc, activeTranscriptDocument) {
+            when {
+                !contextEpisode?.transcriptLrc.isNullOrBlank() -> contextEpisode?.transcriptLrc.orEmpty()
+                activeTranscriptDocument != null && activeTranscriptDocument.cues.isNotEmpty() ->
+                    activeTranscriptDocument.cues.joinToString("\n") { cue ->
+                        if (cue.startMs >= 0L) {
+                            val min = (cue.startMs / 60_000L)
+                            val sec = (cue.startMs % 60_000L) / 1_000L
+                            val cs = (cue.startMs % 1_000L) / 10L
+                            "[%02d:%02d.%02d] %s".format(min, sec, cs, cue.text)
+                        } else {
+                            cue.text
+                        }
+                    }
+                else -> ""
+            }
+        }
+        val hasTranslationAvailable = remember(activeTranscriptDocument, availableTranscriptDocuments) {
+            (activeTranscriptDocument?.cues?.any { !it.translation.isNullOrBlank() } == true) ||
+                availableTranscriptDocuments.size > 1
+        }
+        val fallbackEp = contextEpisode ?: Episode(
+            id = item.episodeId,
+            podcastId = item.podcastId,
+            podcastTitle = item.podcastTitle,
+            hostId = item.hostId,
+            hostName = item.hostName,
+            categoryId = "",
+            categoryName = "",
+            episodeNumber = 1,
+            title = item.title,
+            summary = "",
+            artworkAsset = item.artworkAsset,
+            audioAsset = item.audioAsset,
+            durationMs = item.durationMs,
+            playbackPositionMs = 0L,
+            isPlayed = false,
+            isSaved = false,
+            isDownloaded = false,
+            fileSizeBytes = 0L,
+            playCount = 0,
+            publishedAt = 0L,
+            lastPlayedAt = null,
+            transcriptLrc = null,
+        )
+        LyricsAndBackgroundOptionsSheet(
+            lyricsDisplayMode = lyricsDisplayMode,
+            onLyricsDisplayModeChanged = onLyricsDisplayModeChanged,
+            showApproximateWordSync = showApproximateWordSync,
+            onShowApproximateWordSyncChanged = { onToggleApproximateWordSync?.invoke(it) },
+            lyricsBlurEnabled = lyricsBlurEnabled,
+            onLyricsBlurEnabledChanged = onLyricsBlurEnabledChanged,
+            autoScrollLyrics = autoScrollLyrics,
+            onAutoScrollLyricsChanged = onAutoScrollLyricsChanged,
+            autoSyncLyrics = autoSyncLyrics,
+            onAutoSyncLyricsChanged = onAutoSyncLyricsChanged,
+            captionFontScale = captionFontScale,
+            onCaptionFontScaleChanged = { onCaptionFontScaleSelected?.invoke(it) },
+            lyricsAlignment = lyricsAlignment,
+            onLyricsAlignmentChanged = onLyricsAlignmentChanged,
+            lyricsSyncOffsetMs = lyricsSyncOffsetMs,
+            onLyricsSyncOffsetChanged = { onLyricsSyncOffsetChanged?.invoke(it) },
+            playerBackgroundMode = playerBackgroundMode,
+            onPlayerBackgroundModeChanged = onPlayerBackgroundModeChanged,
+            animatedArtworkEnabled = animatedArtworkEnabled,
+            onAnimatedArtworkChanged = onAnimatedArtworkChanged,
+            livingArtworkBackground = livingArtworkBackground,
+            onLivingArtworkChanged = onLivingArtworkChanged,
+            backgroundBlurIntensity = backgroundBlurIntensity,
+            onBackgroundBlurIntensityChanged = onBackgroundBlurIntensityChanged,
+            backgroundBrightness = backgroundBrightness,
+            onBackgroundBrightnessChanged = onBackgroundBrightnessChanged,
+            backgroundMotionIntensity = backgroundMotionIntensity,
+            onBackgroundMotionIntensityChanged = onBackgroundMotionIntensityChanged,
+            backgroundSaturation = backgroundSaturation,
+            onBackgroundSaturationChanged = onBackgroundSaturationChanged,
+            onResetBackgroundAppearance = onResetBackgroundAppearance,
+            hasLyrics = rawLyricsText.isNotBlank(),
+            currentLyricsRawText = rawLyricsText,
+            activeDocument = activeTranscriptDocument,
+            availableDocuments = availableTranscriptDocuments,
+            onSelectTranscriptLanguage = onSelectTranscriptLanguage,
+            onRefreshLyrics = { onRefreshLyricsForEpisode(fallbackEp) },
+            onImportLyrics = { onImportTranscriptForEpisode(fallbackEp) },
+            onSaveEditedLyrics = { updatedText -> onSaveEditedLyricsForEpisode(fallbackEp, updatedText) },
+            onExportLyrics = { onExportLyricsForEpisode(fallbackEp, rawLyricsText) },
+            keepScreenOnForTranscript = keepScreenOnForTranscript,
+            onKeepScreenOnChanged = onKeepScreenOnChanged,
+            hasTranslationAvailable = hasTranslationAvailable,
+            showLyricsTranslation = showLyricsTranslation,
+            onShowLyricsTranslationChanged = { onToggleLyricsTranslation?.invoke(it) },
+            showLockScreenLyrics = showLockScreenLyrics,
+            onShowLockScreenLyricsChanged = onShowLockScreenLyricsChanged,
+            onResetLyricsAppearance = onResetLyricsAppearance,
+            onDismiss = { lyricsOptionsSheetVisible = false },
+        )
+    }
+
+    val sheetEpisode = contextEpisode ?: Episode(
+        id = item.episodeId,
+        podcastId = item.podcastId,
+        podcastTitle = item.podcastTitle,
+        hostId = item.hostId,
+        hostName = item.hostName,
+        categoryId = "",
+        categoryName = "",
+        episodeNumber = 1,
+        title = item.title,
+        summary = "",
+        artworkAsset = item.artworkAsset,
+        audioAsset = item.audioAsset,
+        durationMs = item.durationMs,
+        playbackPositionMs = 0L,
+        isPlayed = false,
+        isSaved = false,
+        isDownloaded = false,
+        fileSizeBytes = 0L,
+        playCount = 0,
+        publishedAt = 0L,
+        lastPlayedAt = null,
+        transcriptLrc = null,
+    )
+
+    if (bookmarkSheetVisible) {
+        AddOrEditBookmarkSheet(
+            episode = sheetEpisode,
+            initialPositionMs = bookmarkInitialPositionMs,
+            existingBookmark = editingBookmark ?: episodeBookmarks.firstOrNull {
+                kotlin.math.abs(it.positionMs - bookmarkInitialPositionMs) <= 750L
+            },
+            onSave = { posMs, endMs, title, desc, tags, colorHex, existingId ->
+                onSaveBookmark(sheetEpisode, posMs, endMs, title, desc, tags, colorHex, existingId)
+            },
+            onDelete = onDeleteBookmark,
+            onDismiss = {
+                bookmarkSheetVisible = false
+                editingBookmark = null
+            },
+        )
+    }
+
+    if (noteSheetVisible) {
+        val seedDraft = if (editingNote == null && noteInitialSeedText != null) {
+            TimestampedNote(
+                id = draftNote?.id ?: "seed_draft",
+                episodeId = sheetEpisode.id,
+                mediaSignature = "",
+                startPositionMs = noteInitialStartMs,
+                endPositionMs = noteInitialEndMs,
+                title = "Note on “${noteInitialSeedText!!.take(32)}”",
+                content = "“${noteInitialSeedText!!}”\n\n",
+                tags = emptyList(),
+                category = "",
+                colorHex = "#F59E0B",
+                isPinned = false,
+                isDraft = true,
+                episodeTitle = sheetEpisode.title,
+                podcastTitle = sheetEpisode.podcastTitle,
+                hostName = sheetEpisode.hostName,
+                artworkAsset = sheetEpisode.artworkAsset,
+                sourceUrl = sheetEpisode.youtubeUrl ?: sheetEpisode.sourceUri,
+                createdAt = System.currentTimeMillis(),
+                updatedAt = System.currentTimeMillis(),
+            )
+        } else {
+            draftNote
+        }
+        AddOrEditTimestampedNoteSheet(
+            episode = sheetEpisode,
+            currentPositionMs = noteInitialStartMs,
+            existingNote = editingNote,
+            initialDraft = seedDraft,
+            onSaveNote = { startMs, endMs, title, content, tags, category, colorHex, isPinned, isDraft, existingId ->
+                onSaveNote(
+                    sheetEpisode,
+                    startMs,
+                    endMs,
+                    title,
+                    content,
+                    tags,
+                    category,
+                    colorHex,
+                    isPinned,
+                    isDraft,
+                    existingId,
+                )
+            },
+            onDiscardDraft = { onDiscardDraftNote(sheetEpisode.id) },
+            onDeleteNote = onDeleteNote,
+            onDismiss = {
+                noteSheetVisible = false
+                editingNote = null
+                noteInitialSeedText = null
+            },
+        )
+    }
+
+    if (abRepeatSheetVisible) {
+        val livePos = playbackPositionFlow?.collectAsStateWithLifecycle()?.value ?: currentPositionMs
+        AbRepeatControllerSheet(
+            episode = sheetEpisode,
+            currentPositionMs = livePos,
+            durationMs = displayedDurationMs,
+            playbackSpeed = playbackSpeed,
+            abRepeatState = abRepeatState,
+            savedRepeatRanges = episodeRepeatRanges,
+            bookmarks = episodeBookmarks,
+            onSetPointA = onSetAbPointA,
+            onSetPointB = onSetAbPointB,
+            onConfigureLoop = onConfigureAbRepeat,
+            onUpdateLoopSettings = onUpdateAbRepeatSettings,
+            onPlaybackSpeedSelected = onPlaybackSpeedSelected,
+            onSaveLoopRange = { startMs, endMs, label, repeatCount, delayMs, spd ->
+                onSaveRepeatRange(sheetEpisode, startMs, endMs, label, repeatCount, delayMs, spd)
+            },
+            onDeleteSavedLoop = onDeleteRepeatRange,
+            onClearLoop = onClearAbRepeat,
+            onDismiss = { abRepeatSheetVisible = false },
+        )
+    }
+
+    if (highlightsBrowserVisible) {
+        EpisodeHighlightsBrowserSheet(
+            episode = sheetEpisode,
+            initialFilterType = highlightsBrowserFilter,
+            bookmarks = episodeBookmarks,
+            notes = episodeNotes,
+            quotes = episodeQuotes,
+            repeatRanges = episodeRepeatRanges,
+            onSeekTo = { posMs, quote ->
+                transcriptSeekPositionMs = posMs
+                transcriptSeekRequestId += 1
+                if (quote != null) {
+                    highlightedQuoteId = quote.id
+                    selectedPanel = FullScreenPlayerPanel.Transcript
+                }
+                onSeek(posMs)
+            },
+            onAddBookmarkClick = {
+                highlightsBrowserVisible = false
+                val livePos = playbackPositionFlow?.value ?: currentPositionMs
+                editingBookmark = null
+                bookmarkInitialPositionMs = livePos
+                bookmarkSheetVisible = true
+            },
+            onEditBookmark = { bm ->
+                highlightsBrowserVisible = false
+                editingBookmark = bm
+                bookmarkInitialPositionMs = bm.positionMs
+                bookmarkSheetVisible = true
+            },
+            onDeleteBookmark = onDeleteBookmark,
+            onAddNoteClick = {
+                highlightsBrowserVisible = false
+                val livePos = playbackPositionFlow?.value ?: currentPositionMs
+                editingNote = null
+                noteInitialStartMs = livePos
+                noteInitialEndMs = null
+                noteInitialSeedText = null
+                noteSheetVisible = true
+            },
+            onEditNote = { n ->
+                highlightsBrowserVisible = false
+                editingNote = n
+                noteInitialStartMs = n.startPositionMs
+                noteInitialEndMs = n.endPositionMs
+                noteInitialSeedText = null
+                noteSheetVisible = true
+            },
+            onDuplicateNote = onDuplicateNote,
+            onTogglePinNote = onTogglePinNote,
+            onDeleteNote = onDeleteNote,
+            onDeleteQuote = onDeleteQuote,
+            onStartAbLoop = { startMs, endMs, label ->
+                onConfigureAbRepeat(startMs, endMs, label, 0, 0L, null, true)
+            },
+            onDeleteRepeatRange = onDeleteRepeatRange,
+            onAddToCollection = { unified ->
+                targetItemForCollection = unified
+                collectionsSheetVisible = true
+            },
+            onShareItem = { unified ->
+                val payload = TimestampShareFormatter.formatUnifiedItemShare(unified, sheetEpisode)
+                onShareText(payload.subject, payload.body)
+            },
+            onOpenExportSheet = {
+                highlightsBrowserVisible = false
+                exportSheetInitialCollection = null
+                exportSheetVisible = true
+            },
+            onDismiss = { highlightsBrowserVisible = false },
+        )
+    }
+
+    if (collectionsSheetVisible) {
+        HighlightCollectionsSheet(
+            collections = highlightCollections,
+            collectionItems = highlightCollectionItems,
+            targetItemToAssign = targetItemForCollection,
+            onCreateOrUpdateCollection = onCreateOrUpdateHighlightCollection,
+            onTogglePinCollection = onTogglePinHighlightCollection,
+            onDeleteCollection = onDeleteHighlightCollection,
+            onToggleItemInCollection = onToggleItemInHighlightCollection,
+            onExportCollection = { col ->
+                collectionsSheetVisible = false
+                exportSheetInitialCollection = col
+                exportSheetVisible = true
+            },
+            onDismiss = {
+                collectionsSheetVisible = false
+                targetItemForCollection = null
+            },
+        )
+    }
+
+    if (exportSheetVisible) {
+        val episodeUnifiedItems = remember(episodeBookmarks, episodeNotes, episodeQuotes, episodeRepeatRanges) {
+            buildList {
+                episodeBookmarks.forEach { add(it.toUnifiedItem()) }
+                episodeNotes.forEach { add(it.toUnifiedItem()) }
+                episodeQuotes.forEach { add(it.toUnifiedItem()) }
+                episodeRepeatRanges.forEach { add(it.toUnifiedItem()) }
+            }.sortedBy { it.startPositionMs }
+        }
+        ExportHighlightsSheet(
+            episodeTitle = sheetEpisode.title,
+            episodeItems = episodeUnifiedItems,
+            allItems = allUnifiedHighlights.ifEmpty { episodeUnifiedItems },
+            collections = highlightCollections,
+            collectionItems = highlightCollectionItems,
+            initialCollection = exportSheetInitialCollection,
+            onSaveToDeviceFile = onSaveExportFile,
+            onShareExportText = onShareText,
+            onDismiss = {
+                exportSheetVisible = false
+                exportSheetInitialCollection = null
+            },
         )
     }
 }

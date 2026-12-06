@@ -80,10 +80,14 @@ data class MusicQueue(
     val episodeIds: List<String> = emptyList(),
     val createdAt: Long = 0L,
     val updatedAt: Long = 0L,
+    val queueDomain: MediaContentType = MediaContentType.Music,
+    val playbackSpeed: Float = 1.0f,
 ) {
     companion object {
         const val DefaultQueueId = "queue_main"
-        const val DefaultQueueName = "Main Queue"
+        const val DefaultQueueName = "Music Queue"
+        const val DefaultPodcastQueueId = "queue_podcast_main"
+        const val DefaultPodcastQueueName = "Podcast Queue"
     }
 }
 

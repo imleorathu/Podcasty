@@ -32,6 +32,7 @@ enum class AppStackPage {
     CategoryDetails,
     LibraryCollections,
     CollectionDetails,
+    LibraryBookmarksHighlights,
     LibrarySavedEpisodes,
     LibraryDownloads,
     LibraryHistory,
@@ -85,6 +86,7 @@ val AppStackPage.destination: AppDestination
         AppStackPage.CategoryDetails,
         AppStackPage.LibraryCollections,
         AppStackPage.CollectionDetails,
+        AppStackPage.LibraryBookmarksHighlights,
         AppStackPage.LibrarySavedEpisodes,
         AppStackPage.LibraryDownloads,
         AppStackPage.LibraryHistory,
@@ -116,6 +118,7 @@ fun AppStackPage.titleRes(destination: AppDestination): Int = when (this) {
     AppStackPage.CategoryDetails -> R.string.category_details_title
     AppStackPage.LibraryCollections -> R.string.library_collections
     AppStackPage.CollectionDetails -> R.string.collection_details_title
+    AppStackPage.LibraryBookmarksHighlights -> R.string.library_bookmarks_highlights
     AppStackPage.LibrarySavedEpisodes -> R.string.library_saved_episodes
     AppStackPage.LibraryDownloads -> R.string.library_downloads
     AppStackPage.LibraryHistory -> R.string.library_history

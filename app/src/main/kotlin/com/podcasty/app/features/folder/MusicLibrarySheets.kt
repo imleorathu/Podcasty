@@ -356,8 +356,18 @@ fun MultiQueueManagerBottomSheet(
     onUndoClearActiveQueue: () -> Unit = {},
     onSaveQueueAsPlaylist: (name: String, episodeIds: List<String>) -> Unit,
     onDismiss: () -> Unit,
+    onCreateQueueInDomain: ((name: String, initialEpisodeIds: List<String>, domain: com.podcasty.app.domain.MediaContentType) -> Unit)? = null,
 ) {
     val colors = LocalPodcastyColors.current
+    val initialActiveQueue = remember(queues, activeQueueId) {
+        queues.firstOrNull { it.id == activeQueueId } ?: queues.firstOrNull { it.isActive }
+    }
+    var selectedDomain by remember(initialActiveQueue?.queueDomain) {
+        mutableStateOf(initialActiveQueue?.queueDomain ?: com.podcasty.app.domain.MediaContentType.Music)
+    }
+    val domainQueues = remember(queues, selectedDomain) {
+        queues.filter { it.queueDomain == selectedDomain }.ifEmpty { queues }
+    }
     var newQueueName by remember { mutableStateOf("") }
     var clearedRecently by remember { mutableStateOf(false) }
     var renamingQueue by remember { mutableStateOf<MusicQueue?>(null) }
@@ -367,7 +377,7 @@ fun MultiQueueManagerBottomSheet(
     PodcastyBottomSheet(
         title = {
             Text(
-                text = if (isPickerMode) "Add ${targetEpisodeIdsToAdd.size} track(s) to queue" else "Music queues",
+                text = if (isPickerMode) "Add ${targetEpisodeIdsToAdd.size} item(s) to queue" else "Music & Podcast Queues",
                 style = MaterialTheme.typography.titleMedium,
                 color = colors.textMain,
             )
@@ -377,10 +387,38 @@ fun MultiQueueManagerBottomSheet(
         Column(
             modifier = Modifier
                 .fillMaxWidth()
-                .heightIn(max = 560.dp)
+                .heightIn(max = 580.dp)
                 .padding(horizontal = 20.dp, vertical = 10.dp),
             verticalArrangement = Arrangement.spacedBy(12.dp),
         ) {
+            Row(
+                modifier = Modifier.fillMaxWidth(),
+                horizontalArrangement = Arrangement.spacedBy(8.dp),
+            ) {
+                Box(Modifier.weight(1f)) {
+                    PodcastyPillButton(
+                        label = "Music Queues (${queues.count { it.queueDomain == com.podcasty.app.domain.MediaContentType.Music }})",
+                        onClick = { selectedDomain = com.podcasty.app.domain.MediaContentType.Music },
+                        variant = if (selectedDomain == com.podcasty.app.domain.MediaContentType.Music) {
+                            PodcastyPillButtonVariant.Primary
+                        } else {
+                            PodcastyPillButtonVariant.Secondary
+                        },
+                    )
+                }
+                Box(Modifier.weight(1f)) {
+                    PodcastyPillButton(
+                        label = "Podcast Queues (${queues.count { it.queueDomain == com.podcasty.app.domain.MediaContentType.Podcast }})",
+                        onClick = { selectedDomain = com.podcasty.app.domain.MediaContentType.Podcast },
+                        variant = if (selectedDomain == com.podcasty.app.domain.MediaContentType.Podcast) {
+                            PodcastyPillButtonVariant.Primary
+                        } else {
+                            PodcastyPillButtonVariant.Secondary
+                        },
+                    )
+                }
+            }
+
             Row(
                 verticalAlignment = Alignment.CenterVertically,
                 horizontalArrangement = Arrangement.spacedBy(8.dp),
@@ -388,7 +426,11 @@ fun MultiQueueManagerBottomSheet(
                 PodcastyTextField(
                     value = newQueueName,
                     onValueChange = { newQueueName = it },
-                    placeholder = "New queue name (e.g., Tamil Songs)",
+                    placeholder = if (selectedDomain == com.podcasty.app.domain.MediaContentType.Podcast) {
+                        "New podcast queue (e.g., AI Tech Shows)"
+                    } else {
+                        "New music queue (e.g., Tamil Songs)"
+                    },
                     size = PodcastyTextFieldSize.Medium,
                     modifier = Modifier.weight(1f),
                 )
@@ -397,7 +439,11 @@ fun MultiQueueManagerBottomSheet(
                     onClick = {
                         val trimmed = newQueueName.trim()
                         if (trimmed.isNotEmpty()) {
-                            onCreateQueue(trimmed, targetEpisodeIdsToAdd)
+                            if (onCreateQueueInDomain != null) {
+                                onCreateQueueInDomain(trimmed, targetEpisodeIdsToAdd, selectedDomain)
+                            } else {
+                                onCreateQueue(trimmed, targetEpisodeIdsToAdd)
+                            }
                             newQueueName = ""
                             if (isPickerMode) onDismiss()
                         }
@@ -413,7 +459,7 @@ fun MultiQueueManagerBottomSheet(
                     .heightIn(max = 320.dp),
                 verticalArrangement = Arrangement.spacedBy(8.dp),
             ) {
-                items(queues, key = { it.id }) { q ->
+                items(domainQueues, key = { it.id }) { q ->
                     val isActive = q.id == activeQueueId || q.isActive
                     Row(
                         modifier = Modifier
@@ -448,7 +494,11 @@ fun MultiQueueManagerBottomSheet(
                                 overflow = TextOverflow.Ellipsis,
                             )
                             Text(
-                                text = "${q.episodeIds.size} tracks",
+                                text = if (q.queueDomain == com.podcasty.app.domain.MediaContentType.Podcast) {
+                                    "${q.episodeIds.size} episodes · ${String.format(java.util.Locale.US, "%.2fx", q.playbackSpeed).replace(".00x", "x").replace("0x", "x")}"
+                                } else {
+                                    "${q.episodeIds.size} tracks"
+                                },
                                 style = MaterialTheme.typography.bodySmall,
                                 color = colors.textMuted,
                             )
@@ -466,7 +516,7 @@ fun MultiQueueManagerBottomSheet(
                             ) {
                                 MaterialSymbol(MaterialSymbols.Edit, "Rename", size = 18.dp, tint = colors.textMuted)
                             }
-                            if (queues.size > 1) {
+                            if (domainQueues.size > 1) {
                                 Box(
                                     modifier = Modifier
                                         .size(34.dp)

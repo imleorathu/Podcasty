@@ -41,10 +41,10 @@ object EmbeddedArtworkParser {
      * (Front Cover 0x03 -> Other 0x00 -> Cover/Media -> other valid images).
      */
     fun extractPictures(rawStream: InputStream): List<ExtractedPicture> {
-        val stream = if (rawStream.markSupported()) rawStream else BufferedInputStream(rawStream, 16 * 1024)
-        stream.mark(16)
-        val magic = ByteArray(4)
-        val n = readFullyOrEof(stream, magic, 0, 4)
+        val stream = if (rawStream.markSupported()) rawStream else BufferedInputStream(rawStream, 32 * 1024)
+        stream.mark(32)
+        val magic = ByteArray(12)
+        val n = readFullyOrEof(stream, magic, 0, 12)
         if (n < 4) return emptyList()
         stream.reset()
 
@@ -60,6 +60,28 @@ object EmbeddedArtworkParser {
             magic[0] == 'I'.code.toByte() && magic[1] == 'D'.code.toByte() &&
                 magic[2] == '3'.code.toByte() ->
                 parseId3v2AndTrailingFlac(stream)
+
+            n >= 8 && magic[4] == 'f'.code.toByte() && magic[5] == 't'.code.toByte() &&
+                magic[6] == 'y'.code.toByte() && magic[7] == 'p'.code.toByte() ->
+                parseMp4CovrPictures(stream)
+
+            n >= 8 && magic[4] == 'm'.code.toByte() && magic[5] == 'o'.code.toByte() &&
+                magic[6] == 'o'.code.toByte() && magic[7] == 'v'.code.toByte() ->
+                parseMp4CovrPictures(stream)
+
+            n >= 12 &&
+                magic[0] == 'R'.code.toByte() && magic[1] == 'I'.code.toByte() &&
+                magic[2] == 'F'.code.toByte() && magic[3] == 'F'.code.toByte() &&
+                magic[8] == 'W'.code.toByte() && magic[9] == 'A'.code.toByte() &&
+                magic[10] == 'V'.code.toByte() && magic[11] == 'E'.code.toByte() ->
+                parseRiffOrFormId3Pictures(stream, isLittleEndianChunkSize = true)
+
+            n >= 12 &&
+                magic[0] == 'F'.code.toByte() && magic[1] == 'O'.code.toByte() &&
+                magic[2] == 'R'.code.toByte() && magic[3] == 'M'.code.toByte() &&
+                magic[8] == 'A'.code.toByte() && magic[9] == 'I'.code.toByte() &&
+                magic[10] == 'F'.code.toByte() && (magic[11] == 'F'.code.toByte() || magic[11] == 'C'.code.toByte()) ->
+                parseRiffOrFormId3Pictures(stream, isLittleEndianChunkSize = false)
 
             else -> emptyList()
         }
@@ -316,6 +338,164 @@ object EmbeddedArtworkParser {
             out += parseFlacPictures(stream)
         }
         return out
+    }
+
+    /**
+     * Parses MP4 / M4A / ALAC / AAC ISO-BMFF `moov -> udta -> meta -> ilst -> covr -> data` atoms
+     * without reading audio `mdat` payloads.
+     */
+    private fun parseMp4CovrPictures(stream: InputStream): List<ExtractedPicture> {
+        val out = ArrayList<ExtractedPicture>(2)
+        val boxHeader = ByteArray(16)
+        var totalRead = 0L
+
+        while (totalRead < MaxHeaderReadBytes && out.isEmpty()) {
+            if (readFullyOrEof(stream, boxHeader, 0, 8) != 8) break
+            totalRead += 8
+            val size32 = readIntBE(boxHeader, 0).toLong() and 0xFFFFFFFFL
+            val type = String(boxHeader, 4, 4, Charsets.ISO_8859_1)
+            var payloadSize: Long
+            if (size32 == 1L) {
+                if (readFullyOrEof(stream, boxHeader, 8, 8) != 8) break
+                totalRead += 8
+                val hi = readIntBE(boxHeader, 8).toLong() and 0xFFFFFFFFL
+                val lo = readIntBE(boxHeader, 12).toLong() and 0xFFFFFFFFL
+                val size64 = (hi shl 32) or lo
+                if (size64 < 16L) break
+                payloadSize = size64 - 16L
+            } else if (size32 == 0L) {
+                break
+            } else {
+                if (size32 < 8L) break
+                payloadSize = size32 - 8L
+            }
+
+            if (type == "moov" && payloadSize in 8L..MaxHeaderReadBytes.toLong()) {
+                val moovBytes = readExactBytes(stream, payloadSize.toInt()) ?: break
+                totalRead += payloadSize
+                extractMp4CovrFromBuffer(moovBytes, 0, moovBytes.size, out)
+                break
+            } else {
+                if (!skipExact(stream, payloadSize)) break
+                totalRead += payloadSize
+            }
+        }
+        return out
+    }
+
+    private fun extractMp4CovrFromBuffer(
+        buf: ByteArray,
+        start: Int,
+        end: Int,
+        out: MutableList<ExtractedPicture>,
+    ) {
+        var pos = start
+        while (pos + 8 <= end) {
+            val rawSize = readIntBE(buf, pos).toLong() and 0xFFFFFFFFL
+            val type = String(buf, pos + 4, 4, Charsets.ISO_8859_1)
+            var headerLen = 8
+            var boxEnd: Int
+            if (rawSize == 1L) {
+                if (pos + 16 > end) break
+                val hi = readIntBE(buf, pos + 8).toLong() and 0xFFFFFFFFL
+                val lo = readIntBE(buf, pos + 12).toLong() and 0xFFFFFFFFL
+                val size64 = (hi shl 32) or lo
+                if (size64 < 16L || pos + size64 > end) break
+                headerLen = 16
+                boxEnd = (pos + size64).toInt()
+            } else if (rawSize == 0L) {
+                boxEnd = end
+            } else {
+                if (rawSize < 8L || pos + rawSize > end) break
+                boxEnd = (pos + rawSize).toInt()
+            }
+
+            val payloadStart = pos + headerLen
+            when (type) {
+                "udta", "ilst" -> extractMp4CovrFromBuffer(buf, payloadStart, boxEnd, out)
+                "meta" -> {
+                    // ISO/IEC 14496-12 FullBox meta has a 4-byte version/flags field before child atoms
+                    val childStart = if (payloadStart + 12 <= boxEnd &&
+                        buf[payloadStart] == 0.toByte()
+                    ) {
+                        payloadStart + 4
+                    } else {
+                        payloadStart
+                    }
+                    extractMp4CovrFromBuffer(buf, childStart, boxEnd, out)
+                }
+                "covr" -> extractMp4DataAtoms(buf, payloadStart, boxEnd, out)
+            }
+            pos = boxEnd
+        }
+    }
+
+    private fun extractMp4DataAtoms(
+        buf: ByteArray,
+        start: Int,
+        end: Int,
+        out: MutableList<ExtractedPicture>,
+    ) {
+        var pos = start
+        while (pos + 16 <= end) {
+            val rawSize = readIntBE(buf, pos).toLong() and 0xFFFFFFFFL
+            val type = String(buf, pos + 4, 4, Charsets.ISO_8859_1)
+            if (rawSize < 16L || pos + rawSize > end) break
+            val boxEnd = (pos + rawSize).toInt()
+            if (type == "data") {
+                val typeIndicator = readIntBE(buf, pos + 8) and 0x00FFFFFF
+                val imgStart = pos + 16
+                val imgLen = boxEnd - imgStart
+                if (imgLen in 33..MaxSinglePictureBytes) {
+                    val mime = when (typeIndicator) {
+                        14 -> "image/png"
+                        13 -> "image/jpeg"
+                        else -> "image/*"
+                    }
+                    out += ExtractedPicture(
+                        pictureType = 3,
+                        mimeType = mime,
+                        bytes = buf.copyOfRange(imgStart, boxEnd),
+                    )
+                }
+            }
+            pos = boxEnd
+        }
+    }
+
+    /**
+     * Parses WAV (`RIFF....WAVE`) and AIFF (`FORM....AIFF`) chunks for embedded `ID3 ` or `id3 ` tags.
+     */
+    private fun parseRiffOrFormId3Pictures(
+        stream: InputStream,
+        isLittleEndianChunkSize: Boolean,
+    ): List<ExtractedPicture> {
+        val header = ByteArray(12)
+        if (readFullyOrEof(stream, header, 0, 12) != 12) return emptyList()
+        val chunkHeader = ByteArray(8)
+        var totalRead = 12L
+        while (totalRead < MaxHeaderReadBytes * 4L) {
+            if (readFullyOrEof(stream, chunkHeader, 0, 8) != 8) break
+            totalRead += 8
+            val chunkId = String(chunkHeader, 0, 4, Charsets.ISO_8859_1)
+            val chunkSize = (if (isLittleEndianChunkSize) {
+                readIntLE(chunkHeader, 4)
+            } else {
+                readIntBE(chunkHeader, 4)
+            }).toLong() and 0xFFFFFFFFL
+
+            if (chunkId.equals("ID3 ", ignoreCase = true) || chunkId.equals("ID3\u0000", ignoreCase = true)) {
+                if (chunkSize in 16L..MaxHeaderReadBytes.toLong()) {
+                    val id3Bytes = readExactBytes(stream, chunkSize.toInt()) ?: break
+                    return parseId3v2AndTrailingFlac(id3Bytes.inputStream())
+                }
+                break
+            }
+            val paddedSkip = chunkSize + (chunkSize and 1L)
+            if (!skipExact(stream, paddedSkip)) break
+            totalRead += paddedSkip
+        }
+        return emptyList()
     }
 
     private fun parseId3v22PicFrame(data: ByteArray, start: Int, len: Int): ExtractedPicture? {

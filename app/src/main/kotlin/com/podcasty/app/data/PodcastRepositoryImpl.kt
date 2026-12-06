@@ -942,25 +942,25 @@ class PodcastRepositoryImpl(
     override suspend fun getTranscriptDocuments(episodeId: String): List<TranscriptDocument> {
         val entities = dao.getTranscriptsForEpisode(episodeId)
         return entities.map { entity ->
-            val cueRows = dao.getCuesForTranscript(entity.id)
-            val cues = if (cueRows.isNotEmpty()) {
-                cueRows.map {
-                    TranscriptCue(
-                        id = it.id,
-                        startMs = it.startMs,
-                        endMs = it.endMs,
-                        text = it.text,
-                        speaker = it.speaker,
-                    )
-                }
-            } else {
-                TranscriptParser.parse(
+            if (entity.rawContent.isNotBlank()) {
+                val parsed = TranscriptParser.parse(
                     episodeId = entity.episodeId,
                     content = entity.rawContent,
                     fileName = "transcript.${entity.format}",
                     language = entity.language,
                     source = TranscriptSource.fromKey(entity.source),
-                ).cues
+                )
+                if (parsed.cues.isNotEmpty()) return@map parsed
+            }
+            val cueRows = dao.getCuesForTranscript(entity.id)
+            val cues = cueRows.map {
+                TranscriptCue(
+                    id = it.id,
+                    startMs = it.startMs,
+                    endMs = it.endMs,
+                    text = it.text,
+                    speaker = it.speaker,
+                )
             }
             TranscriptDocument(
                 episodeId = entity.episodeId,
@@ -1403,7 +1403,7 @@ class PodcastRepositoryImpl(
         notifyLibraryMutated()
     }
 
-    // --- Multi-Queue Implementation ---
+    // --- Multi-Queue Implementation (Separate Music Queue & Podcast Queue Domains) ---
 
     override fun observeMusicQueues(): Flow<List<MusicQueue>> = combine(
         dao.observeMusicQueues(),
@@ -1422,6 +1422,8 @@ class PodcastRepositoryImpl(
                 episodeIds = itemsByQueue[q.id].orEmpty().map { it.episodeId },
                 createdAt = q.createdAt,
                 updatedAt = q.updatedAt,
+                queueDomain = MediaContentType.fromKey(q.queueDomain),
+                playbackSpeed = q.playbackSpeed.coerceIn(0.5f, 2.5f),
             )
         }
     }.flowOn(Dispatchers.Default)
@@ -1441,15 +1443,24 @@ class PodcastRepositoryImpl(
                 episodeIds = items,
                 createdAt = q.createdAt,
                 updatedAt = q.updatedAt,
+                queueDomain = MediaContentType.fromKey(q.queueDomain),
+                playbackSpeed = q.playbackSpeed.coerceIn(0.5f, 2.5f),
             )
         }
     }
 
-    override suspend fun ensureDefaultMusicQueue(): MusicQueue {
-        val existing = dao.getMusicQueues()
+    override suspend fun ensureDefaultMusicQueue(): MusicQueue =
+        ensureDefaultQueueForDomain(MediaContentType.Music)
+
+    override suspend fun ensureDefaultPodcastQueue(): MusicQueue =
+        ensureDefaultQueueForDomain(MediaContentType.Podcast)
+
+    override suspend fun ensureDefaultQueueForDomain(domain: MediaContentType): MusicQueue {
+        val domainKey = domain.key
+        val existing = dao.getQueuesByDomain(domainKey)
         val active = existing.firstOrNull { it.isActive } ?: existing.firstOrNull()
         if (active != null) {
-            if (!active.isActive) dao.setActiveMusicQueueFlag(active.id)
+            if (!active.isActive) dao.setActiveQueueFlagForDomain(active.id, domainKey)
             val ids = dao.getQueueEpisodeIds(active.id)
             return MusicQueue(
                 id = active.id,
@@ -1462,17 +1473,31 @@ class PodcastRepositoryImpl(
                 episodeIds = ids,
                 createdAt = active.createdAt,
                 updatedAt = active.updatedAt,
+                queueDomain = domain,
+                playbackSpeed = active.playbackSpeed.coerceIn(0.5f, 2.5f),
             )
         }
         val now = System.currentTimeMillis()
+        val defaultId = if (domain == MediaContentType.Podcast) {
+            MusicQueue.DefaultPodcastQueueId
+        } else {
+            MusicQueue.DefaultQueueId
+        }
+        val defaultName = if (domain == MediaContentType.Podcast) {
+            MusicQueue.DefaultPodcastQueueName
+        } else {
+            MusicQueue.DefaultQueueName
+        }
         val created = MusicQueueEntity(
-            id = MusicQueue.DefaultQueueId,
-            name = MusicQueue.DefaultQueueName,
+            id = defaultId,
+            name = defaultName,
             isActive = true,
             shuffle = false,
             repeatMode = RepeatMode.Off.name,
             createdAt = now,
             updatedAt = now,
+            queueDomain = domainKey,
+            playbackSpeed = 1.0f,
         )
         dao.upsertMusicQueue(created)
         return MusicQueue(
@@ -1481,6 +1506,8 @@ class PodcastRepositoryImpl(
             isActive = true,
             createdAt = now,
             updatedAt = now,
+            queueDomain = domain,
+            playbackSpeed = 1.0f,
         )
     }
 
@@ -1488,8 +1515,12 @@ class PodcastRepositoryImpl(
         name: String,
         initialEpisodeIds: List<String>,
         activate: Boolean,
+        domain: MediaContentType,
     ): String {
-        val cleanName = name.trim().ifBlank { "Queue ${(dao.getMusicQueues().size + 1)}" }
+        val domainKey = domain.key
+        val existingInDomain = dao.getQueuesByDomain(domainKey)
+        val fallbackLabel = if (domain == MediaContentType.Podcast) "Podcast Queue" else "Music Queue"
+        val cleanName = name.trim().ifBlank { "$fallbackLabel ${(existingInDomain.size + 1)}" }
         val now = System.currentTimeMillis()
         val id = "queue_${UUID.randomUUID().toString().replace("-", "").take(12)}"
         val distinctIds = initialEpisodeIds.distinct()
@@ -1501,10 +1532,12 @@ class PodcastRepositoryImpl(
                 currentEpisodeId = distinctIds.firstOrNull(),
                 createdAt = now,
                 updatedAt = now,
+                queueDomain = domainKey,
+                playbackSpeed = 1.0f,
             ),
         )
         if (activate) {
-            dao.setActiveMusicQueueFlag(id)
+            dao.setActiveQueueFlagForDomain(id, domainKey)
         }
         if (distinctIds.isNotEmpty()) {
             dao.replaceMusicQueueItems(id, distinctIds, now)
@@ -1520,16 +1553,17 @@ class PodcastRepositoryImpl(
 
     override suspend fun deleteMusicQueue(queueId: String) {
         val all = dao.getMusicQueues()
-        if (all.size <= 1) {
+        val deleting = all.firstOrNull { it.id == queueId } ?: return
+        val domainQueues = all.filter { it.queueDomain == deleting.queueDomain }
+        if (domainQueues.size <= 1) {
             dao.deleteAllItemsFromMusicQueue(queueId)
             return
         }
-        val deleting = all.firstOrNull { it.id == queueId }
         dao.deleteAllItemsFromMusicQueue(queueId)
         dao.deleteMusicQueue(queueId)
-        if (deleting?.isActive == true) {
-            val next = all.firstOrNull { it.id != queueId }
-            if (next != null) dao.setActiveMusicQueueFlag(next.id)
+        if (deleting.isActive) {
+            val next = domainQueues.firstOrNull { it.id != queueId }
+            if (next != null) dao.setActiveQueueFlagForDomain(next.id, deleting.queueDomain)
         }
     }
 
@@ -1574,6 +1608,7 @@ class PodcastRepositoryImpl(
         repeatMode: RepeatMode,
         currentEpisodeId: String?,
         currentPositionMs: Long,
+        playbackSpeed: Float,
     ) {
         dao.updateMusicQueuePlaybackState(
             queueId = queueId,
@@ -1582,6 +1617,7 @@ class PodcastRepositoryImpl(
             currentEpisodeId = currentEpisodeId,
             currentPositionMs = currentPositionMs.coerceAtLeast(0L),
             updatedAt = System.currentTimeMillis(),
+            playbackSpeed = playbackSpeed.coerceIn(0.5f, 2.5f),
         )
     }
 

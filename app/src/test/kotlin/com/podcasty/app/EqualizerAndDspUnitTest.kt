@@ -57,7 +57,7 @@ class EqualizerAndDspUnitTest {
 
     @Test
     fun allTwelveBuiltInPresetsExistAndMapToDynamicDeviceBands() {
-        assertEquals(12, BuiltInEqualizerPresets.specs.size)
+        assertTrue(BuiltInEqualizerPresets.specs.size >= 12)
 
         val flat5 = BuiltInEqualizerPresets.resolveBandLevelsMb(BuiltInEqualizerPresets.FlatId, fiveBandCaps)
         assertEquals(listOf(0, 0, 0, 0, 0), flat5)

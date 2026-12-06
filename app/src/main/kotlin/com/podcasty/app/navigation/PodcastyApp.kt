@@ -81,6 +81,7 @@ import com.podcasty.app.domain.InsightPeriod
 import com.podcasty.app.domain.InsightUiState
 import com.podcasty.app.domain.LinearFolderSummary
 import com.podcasty.app.domain.ListeningHistoryEntry
+import com.podcasty.app.domain.MediaContentType
 import com.podcasty.app.domain.MediaSourceType
 import com.podcasty.app.domain.MusicFolder
 import com.podcasty.app.domain.MusicLibraryCategory
@@ -129,6 +130,7 @@ import com.podcasty.app.features.hosts.HostDetailsScreen
 import com.podcasty.app.features.hosts.HostsScreen
 import com.podcasty.app.features.hosts.HostsUiState
 import com.podcasty.app.features.insights.InsightScreen
+import com.podcasty.app.features.library.BookmarksAndHighlightsScreen
 import com.podcasty.app.features.library.DownloadsScreen
 import com.podcasty.app.features.library.HistoryScreen
 import com.podcasty.app.features.library.LibraryScreen
@@ -147,6 +149,15 @@ import com.podcasty.app.features.settings.AppearanceScreen
 import com.podcasty.app.features.settings.DownloadsSettingsScreen
 import com.podcasty.app.features.settings.PlaybackSettingsScreen
 import com.podcasty.app.features.settings.SettingsScreen
+import com.podcasty.app.database.HighlightCollectionItemEntity
+import com.podcasty.app.highlights.AbRepeatState
+import com.podcasty.app.highlights.HighlightCollection
+import com.podcasty.app.highlights.HighlightItemType
+import com.podcasty.app.highlights.MediaBookmark
+import com.podcasty.app.highlights.RepeatRange
+import com.podcasty.app.highlights.TimestampedNote
+import com.podcasty.app.highlights.TranscriptQuote
+import com.podcasty.app.highlights.UnifiedHighlightItem
 import com.podcasty.app.ui.components.AnchoredPopupMenuHost
 import com.podcasty.app.ui.components.EpisodeContextBottomSheet
 import com.podcasty.app.ui.components.EpisodeContextBottomSheetRequest
@@ -199,6 +210,16 @@ data class PodcastyAppModels(
     val hasAsrTokenStored: Boolean = false,
     val hasYouTubeApiKeyStored: Boolean = false,
     val musicBrowserState: MusicBrowserUiState = MusicBrowserUiState(),
+    val abRepeatState: AbRepeatState = AbRepeatState(),
+    val currentEpisodeBookmarks: List<MediaBookmark> = emptyList(),
+    val currentEpisodeNotes: List<TimestampedNote> = emptyList(),
+    val currentEpisodeQuotes: List<TranscriptQuote> = emptyList(),
+    val currentEpisodeRepeatRanges: List<RepeatRange> = emptyList(),
+    val currentEpisodeDraftNote: TimestampedNote? = null,
+    val allUnifiedHighlights: List<UnifiedHighlightItem> = emptyList(),
+    val highlightCollections: List<HighlightCollection> = emptyList(),
+    val highlightCollectionItems: List<HighlightCollectionItemEntity> = emptyList(),
+    val highlightedSearchTerm: String? = null,
 )
 
 @Stable
@@ -298,6 +319,26 @@ data class PodcastyAppCallbacks(
     val onShowSpeedBadgeChanged: (Boolean) -> Unit,
     val onKeepScreenOnChanged: (Boolean) -> Unit,
     val onLivingArtworkChanged: (Boolean) -> Unit,
+    val onAnimatedArtworkChanged: (Boolean) -> Unit = {},
+    val onPlayerBackgroundModeChanged: (String) -> Unit = {},
+    val onBackgroundBlurIntensityChanged: (Float) -> Unit = {},
+    val onBackgroundBrightnessChanged: (Float) -> Unit = {},
+    val onBackgroundMotionIntensityChanged: (Float) -> Unit = {},
+    val onBackgroundSaturationChanged: (Float) -> Unit = {},
+    val onResetBackgroundAppearance: () -> Unit = {},
+    val onLyricsDisplayModeChanged: (String) -> Unit = {},
+    val onLyricsBlurEnabledChanged: (Boolean) -> Unit = {},
+    val onLyricsAlignmentChanged: (String) -> Unit = {},
+    val onResetLyricsAppearance: () -> Unit = {},
+    val onRefreshLyricsForEpisode: (Episode) -> Unit = {},
+    val onSaveEditedLyricsForEpisode: (Episode, String) -> Unit = { _, _ -> },
+    val onExportLyricsForEpisode: (Episode, String) -> Unit = { _, _ -> },
+    val onAudioProcessingModeChanged: (String) -> Unit = {},
+    val onRepairMissingArtwork: () -> Unit = {},
+    val onOnlineArtworkRepairChanged: (Boolean) -> Unit = {},
+    val onPreferWifiForArtworkChanged: (Boolean) -> Unit = {},
+    val onLyricsSyncOffsetChanged: (Int) -> Unit = {},
+    val onShowApproximateWordSyncChanged: (Boolean) -> Unit = {},
     val onAutoDownloadChanged: (Boolean) -> Unit,
     // Music Library, Storage, Lyrics, Playback & Bluetooth Settings
     val onSelectDefaultMusicFolder: () -> Unit,
@@ -330,6 +371,13 @@ data class PodcastyAppCallbacks(
     val onOptionalHomeCategoryChanged: (String) -> Unit = {},
     val onShakeSkipSensitivityChanged: (Int) -> Unit = {},
     val onReplayGainModeChanged: (Int) -> Unit = {},
+    val onNormalizationEnabledChanged: (Boolean) -> Unit = {},
+    val onLoudnessNormalizationEnabledChanged: (Boolean) -> Unit = {},
+    val onTargetLoudnessLufsChanged: (Float) -> Unit = {},
+    val onNormalizationPreventClippingChanged: (Boolean) -> Unit = {},
+    val onVoiceEnhancementEnabledChanged: (Boolean) -> Unit = {},
+    val onVoiceEnhancementAutoForPodcastsChanged: (Boolean) -> Unit = {},
+    val onVoiceEnhancementPresetSelected: (String) -> Unit = {},
     val onPlayerSecondaryControlsChanged: (List<String>) -> Unit = {},
     val onPauseOnHeadphoneDisconnectChanged: (Boolean) -> Unit,
     val onBluetoothMediaControlsChanged: (Boolean) -> Unit,
@@ -363,9 +411,37 @@ data class PodcastyAppCallbacks(
     val onMusicLoadMoreArtists: () -> Unit = {},
     val onMusicLoadMoreFolderSongs: () -> Unit = {},
     val onOpenQueueManager: () -> Unit = {},
+    val onSwitchQueueDomain: (MediaContentType) -> Unit = {},
+    val onOpenTranscriptWordSearch: (searchAllEpisodes: Boolean, initialQuery: String) -> Unit = { _, _ -> },
     val onOpenExcludedFolders: () -> Unit = {},
     val onOpenEqualizer: () -> Unit = {},
     val onHandleFileOrQueueRequest: (EpisodeContextBottomSheetRequest) -> Unit = {},
+    // Bookmarks, Notes, Quotes, Highlight Collections, A–B Repeat & Export
+    val onQuickAddBookmark: (Episode, Long, String?) -> Unit = { _, _, _ -> },
+    val onSaveBookmark: (Episode, Long, Long?, String, String, List<String>, String, String?) -> Unit = { _, _, _, _, _, _, _, _ -> },
+    val onDeleteBookmark: (String) -> Unit = {},
+    val onSaveNote: (Episode, Long, Long?, String, String, List<String>, String, String, Boolean, Boolean, String?) -> Unit = { _, _, _, _, _, _, _, _, _, _, _ -> },
+    val onDiscardDraftNote: (String) -> Unit = {},
+    val onDuplicateNote: (String) -> Unit = {},
+    val onTogglePinNote: (String) -> Unit = {},
+    val onDeleteNote: (String) -> Unit = {},
+    val onSaveQuote: (Episode, Long, Long, String, String?) -> Unit = { _, _, _, _, _ -> },
+    val onDeleteQuote: (String) -> Unit = {},
+    val onSetAbPointA: (Long?) -> Unit = {},
+    val onSetAbPointB: (Long?) -> Unit = {},
+    val onConfigureAbRepeat: (Long, Long, String, Int, Long, Float?, Boolean) -> Unit = { _, _, _, _, _, _, _ -> },
+    val onUpdateAbRepeatSettings: (Int?, Long?, Boolean?) -> Unit = { _, _, _ -> },
+    val onSaveRepeatRange: (Episode, Long, Long, String, Int, Long, Float) -> Unit = { _, _, _, _, _, _, _ -> },
+    val onDeleteRepeatRange: (String) -> Unit = {},
+    val onClearAbRepeat: () -> Unit = {},
+    val onCreateOrUpdateHighlightCollection: (String, String, String, String?) -> Unit = { _, _, _, _ -> },
+    val onTogglePinHighlightCollection: (String) -> Unit = {},
+    val onDeleteHighlightCollection: (String) -> Unit = {},
+    val onToggleItemInHighlightCollection: (String, HighlightItemType, String, Boolean) -> Unit = { _, _, _, _ -> },
+    val onOpenHighlightAtTimestamp: (String, Long, Long?, String?) -> Unit = { _, _, _, _ -> },
+    val onDeleteHighlightItem: (HighlightItemType, String) -> Unit = { _, _ -> },
+    val onShareHighlightText: (String, String) -> Unit = { _, _ -> },
+    val onSaveHighlightExportFile: (String, String, String) -> Unit = { _, _, _ -> },
 )
 
 @Composable
@@ -391,6 +467,7 @@ fun PodcastyApp(
         val hostsListState = remember(models.hostsState.sortOption, models.hostsState.sortOrder) { LazyListState() }
         val categoriesListState = remember(models.categoriesState.sortOption, models.categoriesState.sortOrder) { LazyListState() }
         val collectionsListState = remember(Unit) { LazyListState() }
+        val bookmarksHighlightsListState = remember { LazyListState() }
         val savedListState = remember { LazyListState() }
         val downloadsListState = remember { LazyListState() }
         val historyListState = remember { LazyListState() }
@@ -514,6 +591,7 @@ fun PodcastyApp(
             hostsListState,
             categoriesListState,
             collectionsListState,
+            bookmarksHighlightsListState,
             savedListState,
             downloadsListState,
             historyListState,
@@ -547,6 +625,8 @@ fun PodcastyApp(
                         categoriesListState.firstVisibleItemIndex > 0 || categoriesListState.firstVisibleItemScrollOffset > 0
                     currentPage == AppStackPage.LibraryCollections ->
                         collectionsListState.firstVisibleItemIndex > 0 || collectionsListState.firstVisibleItemScrollOffset > 0
+                    currentPage == AppStackPage.LibraryBookmarksHighlights ->
+                        bookmarksHighlightsListState.firstVisibleItemIndex > 0 || bookmarksHighlightsListState.firstVisibleItemScrollOffset > 0
                     currentPage == AppStackPage.LibrarySavedEpisodes ->
                         savedListState.firstVisibleItemIndex > 0 || savedListState.firstVisibleItemScrollOffset > 0
                     currentPage == AppStackPage.LibraryDownloads ->
@@ -779,6 +859,21 @@ fun PodcastyApp(
                                                 onThemeModeSelected = { callbacks.onIntent(AppIntent.SetThemeMode(it)) },
                                                 reduceTransparency = uiState.reduceTransparency,
                                                 onReduceTransparencyChanged = { callbacks.onIntent(AppIntent.SetReduceTransparency(it)) },
+                                                animatedArtworkEnabled = models.userSettings.animatedArtworkEnabled,
+                                                onAnimatedArtworkChanged = callbacks.onAnimatedArtworkChanged,
+                                                livingArtworkBackground = models.userSettings.livingArtworkBackground,
+                                                onLivingArtworkChanged = callbacks.onLivingArtworkChanged,
+                                                playerBackgroundMode = models.userSettings.playerBackgroundMode,
+                                                onPlayerBackgroundModeChanged = callbacks.onPlayerBackgroundModeChanged,
+                                                backgroundBlurIntensity = models.userSettings.backgroundBlurIntensity,
+                                                onBackgroundBlurIntensityChanged = callbacks.onBackgroundBlurIntensityChanged,
+                                                backgroundBrightness = models.userSettings.backgroundBrightness,
+                                                onBackgroundBrightnessChanged = callbacks.onBackgroundBrightnessChanged,
+                                                backgroundMotionIntensity = models.userSettings.backgroundMotionIntensity,
+                                                onBackgroundMotionIntensityChanged = callbacks.onBackgroundMotionIntensityChanged,
+                                                backgroundSaturation = models.userSettings.backgroundSaturation,
+                                                onBackgroundSaturationChanged = callbacks.onBackgroundSaturationChanged,
+                                                onResetBackgroundAppearance = callbacks.onResetBackgroundAppearance,
                                                 hazeState = hazeState,
                                                 modifier = settingsMod,
                                             )
@@ -792,6 +887,9 @@ fun PodcastyApp(
                                                 onExportPlaylists = callbacks.onExportPlaylists,
                                                 onRestorePlaylists = callbacks.onRestorePlaylists,
                                                 onFindDuplicates = callbacks.onFindDuplicates,
+                                                onRepairMissingArtwork = callbacks.onRepairMissingArtwork,
+                                                onOnlineArtworkRepairChanged = callbacks.onOnlineArtworkRepairChanged,
+                                                onPreferWifiForArtworkChanged = callbacks.onPreferWifiForArtworkChanged,
                                                 onScanMediaStore = callbacks.onScanMediaStore,
                                                 onAutoLibraryRefreshChanged = callbacks.onAutoLibraryRefreshChanged,
                                                 onIncludeSubfoldersChanged = callbacks.onIncludeSubfoldersChanged,
@@ -848,10 +946,18 @@ fun PodcastyApp(
                                                 onOptionalHomeCategoryChanged = callbacks.onOptionalHomeCategoryChanged,
                                                 onShakeSkipSensitivityChanged = callbacks.onShakeSkipSensitivityChanged,
                                                 onReplayGainModeChanged = callbacks.onReplayGainModeChanged,
+                                                onNormalizationEnabledChanged = callbacks.onNormalizationEnabledChanged,
+                                                onLoudnessNormalizationEnabledChanged = callbacks.onLoudnessNormalizationEnabledChanged,
+                                                onTargetLoudnessLufsChanged = callbacks.onTargetLoudnessLufsChanged,
+                                                onNormalizationPreventClippingChanged = callbacks.onNormalizationPreventClippingChanged,
+                                                onVoiceEnhancementEnabledChanged = callbacks.onVoiceEnhancementEnabledChanged,
+                                                onVoiceEnhancementAutoForPodcastsChanged = callbacks.onVoiceEnhancementAutoForPodcastsChanged,
+                                                onVoiceEnhancementPresetSelected = callbacks.onVoiceEnhancementPresetSelected,
                                                 onPlayerSecondaryControlsChanged = callbacks.onPlayerSecondaryControlsChanged,
                                                 onShowSpeedBadgeChanged = callbacks.onShowSpeedBadgeChanged,
                                                 onKeepScreenOnChanged = callbacks.onKeepScreenOnChanged,
                                                 onLivingArtworkChanged = callbacks.onLivingArtworkChanged,
+                                                onAudioProcessingModeChanged = callbacks.onAudioProcessingModeChanged,
                                                 modifier = settingsMod,
                                             )
                                             AppStackPage.SettingsBluetooth -> BluetoothSettingsScreen(
@@ -920,6 +1026,9 @@ fun PodcastyApp(
                                             onPodcastPlayNext = callbacks.onEpisodesPlayNext,
                                             onPodcastAddToQueue = callbacks.onEpisodesAddToQueue,
                                             onPodcastSaveAll = callbacks.onEpisodesSaveAll,
+                                            onOpenSpokenWordSearch = { initialQuery ->
+                                                callbacks.onOpenTranscriptWordSearch(true, initialQuery)
+                                            },
                                             modifier = Modifier.fillMaxSize(),
                                         )
 
@@ -1214,6 +1323,29 @@ fun PodcastyApp(
                                             )
                                         }
 
+                                        AppStackPage.LibraryBookmarksHighlights -> BookmarksAndHighlightsScreen(
+                                            allItems = models.allUnifiedHighlights,
+                                            collections = models.highlightCollections,
+                                            collectionItems = models.highlightCollectionItems,
+                                            episodesById = episodesById,
+                                            listState = bookmarksHighlightsListState,
+                                            contentPadding = contentPadding,
+                                            onOpenItemAtTimestamp = { epId, posMs, loopEndMs, loopLabel ->
+                                                callbacks.onOpenHighlightAtTimestamp(epId, posMs, loopEndMs, loopLabel)
+                                                setFullScreenVisible(true)
+                                            },
+                                            onDeleteItem = callbacks.onDeleteHighlightItem,
+                                            onTogglePinNote = callbacks.onTogglePinNote,
+                                            onDuplicateNote = callbacks.onDuplicateNote,
+                                            onCreateOrUpdateCollection = callbacks.onCreateOrUpdateHighlightCollection,
+                                            onTogglePinCollection = callbacks.onTogglePinHighlightCollection,
+                                            onDeleteCollection = callbacks.onDeleteHighlightCollection,
+                                            onToggleItemInCollection = callbacks.onToggleItemInHighlightCollection,
+                                            onShareText = callbacks.onShareHighlightText,
+                                            onSaveExportFile = callbacks.onSaveHighlightExportFile,
+                                            modifier = Modifier.fillMaxSize(),
+                                        )
+
                                         AppStackPage.LibrarySavedEpisodes -> {
                                             val saved = remember(models.allEpisodes) {
                                                 models.allEpisodes.filter { it.isSaved }.sortedByDescending { it.publishedAt }
@@ -1296,6 +1428,7 @@ fun PodcastyApp(
                                                 onHostsSelected = { callbacks.onIntent(AppIntent.OpenPage(AppStackPage.LibraryHosts)) },
                                                 onCategoriesSelected = { callbacks.onIntent(AppIntent.OpenPage(AppStackPage.LibraryCategories)) },
                                                 onCollectionsSelected = { callbacks.onIntent(AppIntent.OpenPage(AppStackPage.LibraryCollections)) },
+                                                onBookmarksHighlightsSelected = { callbacks.onIntent(AppIntent.OpenPage(AppStackPage.LibraryBookmarksHighlights)) },
                                                 onSavedEpisodesSelected = { callbacks.onIntent(AppIntent.OpenPage(AppStackPage.LibrarySavedEpisodes)) },
                                                 onDownloadsSelected = { callbacks.onIntent(AppIntent.OpenPage(AppStackPage.LibraryDownloads)) },
                                                 onHistorySelected = { callbacks.onIntent(AppIntent.OpenPage(AppStackPage.LibraryHistory)) },
@@ -1498,6 +1631,39 @@ fun PodcastyApp(
                     skipBackwardSeconds = models.userSettings.skipBackwardSeconds,
                     skipForwardSeconds = models.userSettings.skipForwardSeconds,
                     livingArtworkBackground = models.userSettings.livingArtworkBackground,
+                    animatedArtworkEnabled = models.userSettings.animatedArtworkEnabled,
+                    playerBackgroundMode = models.userSettings.playerBackgroundMode,
+                    backgroundBlurIntensity = models.userSettings.backgroundBlurIntensity,
+                    backgroundBrightness = models.userSettings.backgroundBrightness,
+                    backgroundMotionIntensity = models.userSettings.backgroundMotionIntensity,
+                    backgroundSaturation = models.userSettings.backgroundSaturation,
+                    lyricsDisplayMode = models.userSettings.lyricsDisplayMode,
+                    lyricsBlurEnabled = models.userSettings.lyricsBlurEnabled,
+                    lyricsAlignment = models.userSettings.lyricsAlignment,
+                    lyricsSyncOffsetMs = models.userSettings.lyricsSyncOffsetMs,
+                    showApproximateWordSync = models.userSettings.showApproximateWordSync,
+                    showLockScreenLyrics = models.userSettings.showLockScreenLyrics,
+                    onLyricsSyncOffsetChanged = callbacks.onLyricsSyncOffsetChanged,
+                    onToggleApproximateWordSync = callbacks.onShowApproximateWordSyncChanged,
+                    onLyricsDisplayModeChanged = callbacks.onLyricsDisplayModeChanged,
+                    onLyricsBlurEnabledChanged = callbacks.onLyricsBlurEnabledChanged,
+                    onLyricsAlignmentChanged = callbacks.onLyricsAlignmentChanged,
+                    onAutoScrollLyricsChanged = callbacks.onAutoScrollLyricsChanged,
+                    onAutoSyncLyricsChanged = callbacks.onAutoSyncLyricsChanged,
+                    onKeepScreenOnChanged = callbacks.onKeepScreenOnChanged,
+                    onShowLockScreenLyricsChanged = callbacks.onShowLockScreenLyricsChanged,
+                    onPlayerBackgroundModeChanged = callbacks.onPlayerBackgroundModeChanged,
+                    onAnimatedArtworkChanged = callbacks.onAnimatedArtworkChanged,
+                    onLivingArtworkChanged = callbacks.onLivingArtworkChanged,
+                    onBackgroundBlurIntensityChanged = callbacks.onBackgroundBlurIntensityChanged,
+                    onBackgroundBrightnessChanged = callbacks.onBackgroundBrightnessChanged,
+                    onBackgroundMotionIntensityChanged = callbacks.onBackgroundMotionIntensityChanged,
+                    onBackgroundSaturationChanged = callbacks.onBackgroundSaturationChanged,
+                    onResetBackgroundAppearance = callbacks.onResetBackgroundAppearance,
+                    onResetLyricsAppearance = callbacks.onResetLyricsAppearance,
+                    onRefreshLyricsForEpisode = callbacks.onRefreshLyricsForEpisode,
+                    onSaveEditedLyricsForEpisode = callbacks.onSaveEditedLyricsForEpisode,
+                    onExportLyricsForEpisode = callbacks.onExportLyricsForEpisode,
                     showSpeedBadge = models.userSettings.showSpeedBadge,
                     secondaryControls = models.userSettings.playerSecondaryControls,
                     keepScreenOnForTranscript = models.userSettings.keepScreenOnForTranscript,
@@ -1540,6 +1706,9 @@ fun PodcastyApp(
                     onShuffleChange = callbacks.onShuffleChange,
                     onRepeatModeChange = callbacks.onRepeatModeChange,
                     onOpenQueueManager = callbacks.onOpenQueueManager,
+                    onSwitchQueueDomain = callbacks.onSwitchQueueDomain,
+                    onOpenTranscriptWordSearch = { all -> callbacks.onOpenTranscriptWordSearch(all, "") },
+                    highlightedSearchTerm = models.highlightedSearchTerm,
                     isSaved = currentPlaybackEpisode?.isSaved == true,
                     onSaveToggle = callbacks.onEpisodeSaveToggle,
                     onDownloadToggle = callbacks.onEpisodeDownloadToggle,
@@ -1548,6 +1717,38 @@ fun PodcastyApp(
                     onEpisodeGoToPodcast = { callbacks.onIntent(AppIntent.OpenPodcastDetails(it)) },
                     onEpisodeGoToHost = { callbacks.onIntent(AppIntent.OpenHostDetails(it)) },
                     onOpenEqualizer = callbacks.onOpenEqualizer,
+                    abRepeatState = models.abRepeatState,
+                    episodeBookmarks = models.currentEpisodeBookmarks,
+                    episodeNotes = models.currentEpisodeNotes,
+                    episodeQuotes = models.currentEpisodeQuotes,
+                    episodeRepeatRanges = models.currentEpisodeRepeatRanges,
+                    allUnifiedHighlights = models.allUnifiedHighlights,
+                    highlightCollections = models.highlightCollections,
+                    highlightCollectionItems = models.highlightCollectionItems,
+                    draftNote = models.currentEpisodeDraftNote,
+                    onQuickAddBookmark = callbacks.onQuickAddBookmark,
+                    onSaveBookmark = callbacks.onSaveBookmark,
+                    onDeleteBookmark = callbacks.onDeleteBookmark,
+                    onSaveNote = callbacks.onSaveNote,
+                    onDiscardDraftNote = callbacks.onDiscardDraftNote,
+                    onDuplicateNote = callbacks.onDuplicateNote,
+                    onTogglePinNote = callbacks.onTogglePinNote,
+                    onDeleteNote = callbacks.onDeleteNote,
+                    onSaveQuote = callbacks.onSaveQuote,
+                    onDeleteQuote = callbacks.onDeleteQuote,
+                    onSetAbPointA = callbacks.onSetAbPointA,
+                    onSetAbPointB = callbacks.onSetAbPointB,
+                    onConfigureAbRepeat = callbacks.onConfigureAbRepeat,
+                    onUpdateAbRepeatSettings = callbacks.onUpdateAbRepeatSettings,
+                    onSaveRepeatRange = callbacks.onSaveRepeatRange,
+                    onDeleteRepeatRange = callbacks.onDeleteRepeatRange,
+                    onClearAbRepeat = callbacks.onClearAbRepeat,
+                    onCreateOrUpdateHighlightCollection = callbacks.onCreateOrUpdateHighlightCollection,
+                    onTogglePinHighlightCollection = callbacks.onTogglePinHighlightCollection,
+                    onDeleteHighlightCollection = callbacks.onDeleteHighlightCollection,
+                    onToggleItemInHighlightCollection = callbacks.onToggleItemInHighlightCollection,
+                    onShareText = callbacks.onShareHighlightText,
+                    onSaveExportFile = callbacks.onSaveHighlightExportFile,
                     onEpisodeContextBottomSheet = { episodeContextSheet = it },
                     onCloseFullscreenThen = ::closeFullScreenPlayerThen,
                     onOpenMediaOutputSwitcher = callbacks.onOpenMediaOutputSwitcher,

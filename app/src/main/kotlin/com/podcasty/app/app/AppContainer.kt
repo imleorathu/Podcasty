@@ -14,12 +14,14 @@ import com.podcasty.app.data.PodcastPreferencesRepository
 import com.podcasty.app.data.PodcastRepositoryImpl
 import com.podcasty.app.database.PodcastyDatabase
 import com.podcasty.app.domain.PodcastRepository
+import com.podcasty.app.highlights.HighlightsRepository
 import com.podcasty.app.player.PodcastPlaybackController
 import com.podcasty.app.player.PodcastPlaybackService
 import com.podcasty.app.podcast.PodcastAudioDownloader
 import com.podcasty.app.podcast.RssPodcastDiscoveryService
 import com.podcasty.app.podcast.YouTubeCaptionExtractorClient
 import com.podcasty.app.podcast.YouTubeMusicDownloadManager
+import com.podcasty.app.storage.ArtworkRepairService
 import com.podcasty.app.storage.LocalMusicScanner
 import com.podcasty.app.storage.MusicFileManager
 import com.podcasty.app.storage.UsbStorageMonitor
@@ -28,6 +30,7 @@ import com.podcasty.app.storage.monitoring.MediaStoreChangeObserver
 import com.podcasty.app.storage.scanner.ScanCoordinator
 import com.podcasty.app.streaming.YouTubeAudioStreamResolver
 import com.podcasty.app.tags.AudioTagEditor
+import com.podcasty.app.transcript.TranscriptWordSearchEngine
 
 @OptIn(UnstableApi::class)
 class AppContainer(context: Context) {
@@ -37,6 +40,8 @@ class AppContainer(context: Context) {
     val credentialStore: SecureCredentialStore = SecureCredentialStore(appContext)
     private val repositoryImpl: PodcastRepositoryImpl = PodcastRepositoryImpl(database.dao())
     val repository: PodcastRepository = repositoryImpl
+    val highlightsRepository: HighlightsRepository = HighlightsRepository(database.dao())
+    val transcriptWordSearchEngine: TranscriptWordSearchEngine = TranscriptWordSearchEngine(database)
     val usbStorageMonitor: UsbStorageMonitor = UsbStorageMonitor(appContext).apply { start() }
     val storagePermissionMonitor: StoragePermissionMonitor = StoragePermissionMonitor(appContext, database.dao())
     val localMusicScanner: LocalMusicScanner = LocalMusicScanner(
@@ -60,6 +65,13 @@ class AppContainer(context: Context) {
         observer.start()
     }
     val musicFileManager: MusicFileManager by lazy { MusicFileManager(appContext, repository, localMusicScanner) }
+    val artworkRepairService: ArtworkRepairService by lazy {
+        ArtworkRepairService(
+            context = appContext,
+            dao = database.dao(),
+            artworkResolver = localMusicScanner.artworkResolver,
+        )
+    }
     val audioTagEditor: AudioTagEditor by lazy {
         AudioTagEditor(appContext).apply { cleanupStaleWorkFiles() }
     }
@@ -91,6 +103,7 @@ class AppContainer(context: Context) {
             engine = PodcastPlaybackService.sharedAudioEffectsEngine,
             preferences = preferences,
             dao = database.dao(),
+            context = appContext,
         )
     }
     val liveCaptionCoordinator: LiveCaptionCoordinator by lazy {

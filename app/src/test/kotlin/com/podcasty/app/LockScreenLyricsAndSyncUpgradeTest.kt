@@ -175,9 +175,10 @@ class LockScreenLyricsAndSyncUpgradeTest {
         assertEquals("♪ அன்பே அன்பே கொல்லாதே", compact.expandedBody)
         assertTrue(compact.renderKey != expanded.renderKey)
 
-        // Default user preferences enable mini player lyrics, expanded lock screen lyrics, and translations
+        // Default user preferences keep lock-screen notification lyrics disabled by default for privacy,
+        // while enabling mini player lyrics, expanded lock-screen formatting when enabled, and translations
         val defaults = PodcastUserSettings()
-        assertTrue(defaults.showLockScreenLyrics)
+        assertFalse(defaults.showLockScreenLyrics)
         assertTrue(defaults.lockScreenLyricsExpanded)
         assertTrue(defaults.showMiniPlayerLyrics)
         assertTrue(defaults.showLyricsTranslation)

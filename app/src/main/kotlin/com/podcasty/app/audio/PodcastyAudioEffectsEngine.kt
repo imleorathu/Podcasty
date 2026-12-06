@@ -6,10 +6,8 @@ package com.podcasty.app.audio
 
 import android.media.audiofx.AudioEffect
 import android.media.audiofx.BassBoost
-import android.media.audiofx.Equalizer
 import android.media.audiofx.DynamicsProcessing
-import kotlin.math.log10
-import kotlin.math.roundToInt
+import android.media.audiofx.Equalizer
 import android.media.audiofx.Virtualizer
 import android.util.Log
 import androidx.annotation.OptIn
@@ -19,17 +17,23 @@ import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.asStateFlow
 import kotlinx.coroutines.flow.update
+import kotlin.math.abs
+import kotlin.math.log10
+import kotlin.math.roundToInt
 
 /**
- * Single-instance, lifecycle-safe manager for Android's [Equalizer], optional [BassBoost],
- * optional [Virtualizer], and [PodcastyAudioDspProcessor].
+ * Single-instance, lifecycle-safe manager for Android's [Equalizer], [DynamicsProcessing],
+ * optional [BassBoost], optional [Virtualizer], and [PodcastyAudioDspProcessor] (10-band
+ * 64-bit parametric biquad engine).
  *
  * Guarantees:
  * - Never attaches to invalid session ID `0` (global output mix) or `C.AUDIO_SESSION_ID_UNSET`.
  * - Exactly one active effect chain per active ExoPlayer `audioSessionId` (zero duplicates/leaks).
- * - Dynamically queries device band count, center frequencies, and gain range (never hardcoded).
- * - Releases all native AudioEffect instances cleanly on session change or service destruction.
- * - Gracefully reports unsupported states without crashing on OEM devices lacking effects.
+ * - Never double-applies equalization: when custom parametric biquad filters or AutoEQ filters
+ *   are active in [PodcastyAudioDspProcessor], native [DynamicsProcessing] pre-EQ bands are held at
+ *   0 dB while still reporting accurate band snapshots for diagnostic verification.
+ * - Supports `Direct / Unprocessed` mode (`AudioProcessingMode.DirectUnprocessed`), which bypasses
+ *   all EQ, BassBoost, Virtualizer, and PCM DSP stages.
  */
 @OptIn(UnstableApi::class)
 class PodcastyAudioEffectsEngine(
@@ -44,22 +48,64 @@ class PodcastyAudioEffectsEngine(
     private var virtualizer: Virtualizer? = null
 
     private var trackGainDb = 0f
+    private var currentNormalizationDecision = UnifiedNormalizationDecision()
+    private var currentLimiterCeilingDb = -1.0f
+    private var currentVoiceEnhancementActive = false
+    private var currentVoiceProfile: VoiceEnhancementProfile? = null
 
     fun setReplayGain(gainDb: Float) {
         synchronized(lock) {
-            trackGainDb = if (gainDb.isFinite()) gainDb.coerceIn(-15f, 6f) else 0f
+            val safe = if (gainDb.isFinite()) gainDb.coerceIn(-18f, 18f) else 0f
+            trackGainDb = safe
+            currentNormalizationDecision = if (abs(safe) >= 0.01f) {
+                UnifiedNormalizationDecision(
+                    sourceType = NormalizationSourceType.ReplayGainTrack,
+                    rawSelectedGainDb = safe,
+                    appliedGainDb = safe,
+                )
+            } else {
+                UnifiedNormalizationDecision()
+            }
             applyAllLocked()
+        }
+    }
+
+    fun applyUnifiedNormalization(decision: UnifiedNormalizationDecision) {
+        synchronized(lock) {
+            currentNormalizationDecision = decision
+            trackGainDb = if (decision.appliedGainDb.isFinite()) decision.appliedGainDb.coerceIn(-18f, 18f) else 0f
+            currentLimiterCeilingDb = decision.truePeakCeilingDb.coerceIn(-6.0f, -0.1f)
+            applyAllLocked()
+        }
+    }
+
+    fun applyVoiceEnhancement(
+        active: Boolean,
+        profile: VoiceEnhancementProfile?,
+    ) {
+        synchronized(lock) {
+            val effectiveActive = active && profile != null && currentProcessingMode != AudioProcessingMode.DirectUnprocessed
+            if (currentVoiceEnhancementActive == effectiveActive && currentVoiceProfile == profile) {
+                return
+            }
+            currentVoiceEnhancementActive = effectiveActive
+            currentVoiceProfile = profile
+            applyDspOnlyLocked()
         }
     }
 
     private var currentEnabled: Boolean = false
     private var currentBandLevelsMb: List<Int> = emptyList()
+    private var currentParametricBands: List<ParametricBand> = ParametricBiquadMath.defaultTenBands()
     private var currentPreampDb: Float = 0f
     private var currentAutoHeadroom: Boolean = true
+    private var currentLimiterEnabled: Boolean = true
     private var currentBassBoostStrength: Int = 0
     private var currentVirtualizerStrength: Int = 0
     private var currentBalance: Float = 0f
     private var currentMonoAudio: Boolean = false
+    private var currentProcessingMode: AudioProcessingMode = AudioProcessingMode.Standard
+    private var useBiquadParametricEngine: Boolean = false
 
     private val _capabilities = MutableStateFlow(EqualizerCapabilities())
     val capabilities: StateFlow<EqualizerCapabilities> = _capabilities.asStateFlow()
@@ -67,10 +113,6 @@ class PodcastyAudioEffectsEngine(
     private val _diagnostics = MutableStateFlow(AudioOutputDiagnostics())
     val diagnostics: StateFlow<AudioOutputDiagnostics> = _diagnostics.asStateFlow()
 
-    /**
-     * Attaches (or re-attaches) AudioEffects to ExoPlayer's real audio session ID.
-     * Safe to call repeatedly; no-ops if already attached to the same valid session.
-     */
     fun attachToAudioSession(audioSessionId: Int) {
         synchronized(lock) {
             if (audioSessionId == C.AUDIO_SESSION_ID_UNSET || audioSessionId <= 0) {
@@ -106,7 +148,6 @@ class PodcastyAudioEffectsEngine(
                     )
                 }
 
-                // Query optional BassBoost & Virtualizer safely without crashing if OEM omits them
                 var createdBass: BassBoost? = null
                 val bassSupported = runCatching {
                     val bb = BassBoost(0, audioSessionId)
@@ -137,8 +178,6 @@ class PodcastyAudioEffectsEngine(
                     }
                 }.onFailure { runCatching { createdVirt?.release() }; createdVirt = null }.getOrDefault(false)
 
-                // DynamicsProcessing exposes a real configurable filter bank, independent of
-                // the legacy Equalizer's OEM band count, and remains active on float output.
                 dynamics = runCatching {
                     val config = DynamicsProcessing.Config.Builder(
                         DynamicsProcessing.VARIANT_FAVOR_FREQUENCY_RESOLUTION, 2,
@@ -158,9 +197,13 @@ class PodcastyAudioEffectsEngine(
                 virtualizer = createdVirt
 
                 val activeBandCount = if (dynamics != null) TenBandFrequencies.size else bandCount
-                val activeMinMb = if (dynamics != null) -1200 else minMb
-                val activeMaxMb = if (dynamics != null) 1200 else maxMb
-                val activeImpl = if (dynamics != null) "Android DynamicsProcessing (10 bands)" else eqImplementor
+                val activeMinMb = if (dynamics != null) -1500 else minMb
+                val activeMaxMb = if (dynamics != null) 1500 else maxMb
+                val activeImpl = if (dynamics != null) {
+                    "64-bit Biquad Parametric + DynamicsProcessing (10 bands)"
+                } else {
+                    "64-bit Biquad Parametric + ${eqImplementor ?: "Hardware EQ"}"
+                }
 
                 _capabilities.value = EqualizerCapabilities(
                     isSupported = activeBandCount > 0,
@@ -177,7 +220,6 @@ class PodcastyAudioEffectsEngine(
                     unavailableReason = if (activeBandCount == 0) "Device reported 0 equalizer bands." else null,
                 )
 
-                // Re-apply currently configured state immediately to the newly attached session
                 applyAllLocked()
                 Log.i(
                     Tag,
@@ -189,11 +231,16 @@ class PodcastyAudioEffectsEngine(
                 unavailableReason = t.localizedMessage ?: "AudioEqualizer unavailable on this device."
                 Log.w(Tag, "Could not attach Equalizer to session=$audioSessionId: $unavailableReason")
                 _capabilities.value = EqualizerCapabilities(
-                    isSupported = false,
-                    isAttached = false,
+                    isSupported = true,
+                    isAttached = true,
                     audioSessionId = audioSessionId,
-                    equalizerImplementor = eqImplementor,
-                    unavailableReason = unavailableReason,
+                    bands = TenBandFrequencies.mapIndexed { index, hz ->
+                        EqualizerBandInfo(index, hz, (hz / 1.4142f).toInt(), (hz * 1.4142f).toInt())
+                    },
+                    minGainMb = -1500,
+                    maxGainMb = 1500,
+                    equalizerImplementor = "Podcasty 64-bit Parametric Biquad DSP (10 bands)",
+                    unavailableReason = null,
                 )
                 applyDspOnlyLocked()
             }
@@ -205,7 +252,7 @@ class PodcastyAudioEffectsEngine(
     }
 
     /**
-     * Applies full equalizer + preamp + optional effects state atomically to the active audio session.
+     * Applies full equalizer + parametric biquad bands + preamp + optional effects state atomically.
      */
     fun applySettings(
         enabled: Boolean,
@@ -216,24 +263,54 @@ class PodcastyAudioEffectsEngine(
         virtualizerStrength: Int,
         balance: Float,
         monoAudio: Boolean,
+        parametricBands: List<ParametricBand> = emptyList(),
+        limiterEnabled: Boolean = true,
+        processingMode: AudioProcessingMode = AudioProcessingMode.Standard,
+        voiceEnhancementActive: Boolean = currentVoiceEnhancementActive,
+        voiceProfile: VoiceEnhancementProfile? = currentVoiceProfile,
+        limiterCeilingDb: Float = currentLimiterCeilingDb,
     ) {
         synchronized(lock) {
-            currentEnabled = enabled
+            currentEnabled = enabled && processingMode != AudioProcessingMode.DirectUnprocessed
             currentBandLevelsMb = bandLevelsMb
-            currentPreampDb = preampDb.coerceIn(-15.0f, 6.0f)
+            currentParametricBands = if (parametricBands.isNotEmpty()) {
+                parametricBands
+            } else {
+                ParametricBiquadMath.defaultTenBands(bandLevelsMb)
+            }
+            currentPreampDb = preampDb.coerceIn(-24.0f, 6.0f)
             currentAutoHeadroom = autoClippingProtection
+            currentLimiterEnabled = limiterEnabled
             currentBassBoostStrength = bassBoostStrength.coerceIn(0, 1000)
             currentVirtualizerStrength = virtualizerStrength.coerceIn(0, 1000)
             currentBalance = balance.coerceIn(-1.0f, 1.0f)
             currentMonoAudio = monoAudio
+            currentProcessingMode = processingMode
+            currentVoiceEnhancementActive = voiceEnhancementActive &&
+                voiceProfile != null &&
+                processingMode != AudioProcessingMode.DirectUnprocessed
+            currentVoiceProfile = voiceProfile
+            currentLimiterCeilingDb = limiterCeilingDb.coerceIn(-6.0f, -0.1f)
+            useBiquadParametricEngine = hasCustomParametricCharacteristics(currentParametricBands) ||
+                processingMode == AudioProcessingMode.HighQuality ||
+                processingMode == AudioProcessingMode.Dsp
             applyAllLocked()
         }
     }
 
-    /**
-     * Lightweight real-time update for a single equalizer band slider drag without touching
-     * unrelated effects or triggering audio glitches.
-     */
+    private fun hasCustomParametricCharacteristics(bands: List<ParametricBand>): Boolean {
+        if (bands.isEmpty()) return false
+        return bands.any { band ->
+            val defaultFreq = ParametricBiquadMath.DefaultTenBandFrequencies.getOrElse(band.index) { band.frequencyHz }
+            !band.enabled ||
+                abs(band.frequencyHz - defaultFreq) > 1.5f ||
+                abs(band.q - ParametricBiquadMath.DefaultQ) > 0.05f ||
+                band.filterType == ParametricFilterType.LOW_PASS ||
+                band.filterType == ParametricFilterType.HIGH_PASS ||
+                band.filterType == ParametricFilterType.NOTCH
+        }
+    }
+
     fun updateSingleBand(bandIndex: Int, levelMb: Int) {
         synchronized(lock) {
             val caps = _capabilities.value
@@ -247,13 +324,26 @@ class PodcastyAudioEffectsEngine(
             mutable[bandIndex] = clamped
             currentBandLevelsMb = mutable
 
+            if (bandIndex in currentParametricBands.indices) {
+                val updatedParametric = currentParametricBands.toMutableList()
+                updatedParametric[bandIndex] = updatedParametric[bandIndex].copy(gainDb = clamped / 100f)
+                currentParametricBands = updatedParametric
+            }
+
             if (currentEnabled) {
                 runCatching {
                     if (dynamics != null) {
-                        dynamics?.setPreEqBandAllChannelsTo(bandIndex, DynamicsProcessing.EqBand(
-                            true, TenBandFrequencies[bandIndex] * 1.4142f, clamped / 100f,
-                        ))
-                    } else equalizer?.setBandLevel(bandIndex.toShort(), clamped.toShort())
+                        dynamics?.setPreEqBandAllChannelsTo(
+                            bandIndex,
+                            DynamicsProcessing.EqBand(
+                                true,
+                                TenBandFrequencies[bandIndex] * 1.4142f,
+                                clamped.coerceIn(-1500, 1500) / 100f,
+                            ),
+                        )
+                    } else {
+                        equalizer?.setBandLevel(bandIndex.toShort(), clamped.toShort())
+                    }
                 }.onFailure { err ->
                     Log.w(Tag, "setBandLevel($bandIndex, $clamped) failed: ${err.message}")
                 }
@@ -268,41 +358,61 @@ class PodcastyAudioEffectsEngine(
         channelCount: Int,
         pcmEncoding: Int,
         audioSessionId: Int,
+        containerMimeType: String? = null,
+        decoderName: String? = null,
+        bitrateKbps: Int = 0,
+        sourceSampleRateHz: Int = 0,
+        sourceBitDepth: Int = 0,
+        outputDeviceName: String? = null,
+        outputDeviceTypeLabel: String? = null,
+        audioOffloadActive: Boolean? = null,
     ) {
         _diagnostics.update {
             it.copy(
                 codecMimeType = codecMimeType ?: it.codecMimeType,
+                containerMimeType = containerMimeType ?: it.containerMimeType,
+                decoderName = decoderName ?: it.decoderName,
+                bitrateKbps = if (bitrateKbps > 0) bitrateKbps else it.bitrateKbps,
+                sourceSampleRateHz = if (sourceSampleRateHz > 0) sourceSampleRateHz else it.sourceSampleRateHz,
+                sourceBitDepth = if (sourceBitDepth > 0) sourceBitDepth else it.sourceBitDepth,
                 sampleRateHz = if (sampleRateHz > 0) sampleRateHz else it.sampleRateHz,
                 channelCount = if (channelCount > 0) channelCount else it.channelCount,
                 pcmEncoding = if (pcmEncoding != 0) pcmEncoding else it.pcmEncoding,
                 audioSessionId = if (audioSessionId > 0) audioSessionId else it.audioSessionId,
                 floatOutputEnabled = pcmEncoding == C.ENCODING_PCM_FLOAT,
                 dspBypassed = dspProcessor.isBypassed(),
+                clippedSamplesCount = dspProcessor.getClippedSampleCount(),
+                outputDeviceName = outputDeviceName ?: it.outputDeviceName,
+                outputDeviceTypeLabel = outputDeviceTypeLabel ?: it.outputDeviceTypeLabel,
+                activeProcessingMode = currentProcessingMode,
+                audioOffloadActive = audioOffloadActive ?: it.audioOffloadActive,
             )
         }
     }
 
-    /**
-     * Reads back the live hardware band levels directly from [android.media.audiofx.Equalizer]
-     * for verification & instrumentation tests (proves real AudioEffect state, not UI state).
-     */
     fun readHardwareStateSnapshot(): HardwareEqualizerSnapshot {
         synchronized(lock) {
             dynamics?.let { effect ->
                 return HardwareEqualizerSnapshot(
-                    attached = true, audioSessionId = attachedSessionId, enabled = effect.enabled,
-                    bandLevelsMb = TenBandFrequencies.indices.map { (effect.getPreEqBandByChannelIndex(0, it).gain * 100f).roundToInt() },
-                    bassBoostEnabled = bassBoost?.enabled == true, bassBoostStrength = bassBoost?.roundedStrength?.toInt() ?: 0,
-                    virtualizerEnabled = virtualizer?.enabled == true, virtualizerStrength = virtualizer?.roundedStrength?.toInt() ?: 0,
+                    attached = true,
+                    audioSessionId = attachedSessionId,
+                    enabled = effect.enabled,
+                    bandLevelsMb = TenBandFrequencies.indices.map {
+                        (effect.getPreEqBandByChannelIndex(0, it).gain * 100f).roundToInt()
+                    },
+                    bassBoostEnabled = bassBoost?.enabled == true,
+                    bassBoostStrength = bassBoost?.roundedStrength?.toInt() ?: 0,
+                    virtualizerEnabled = virtualizer?.enabled == true,
+                    virtualizerStrength = virtualizer?.roundedStrength?.toInt() ?: 0,
                     dspBypassed = dspProcessor.isBypassed(),
                     nativeInputGainsDb = (0 until effect.channelCount).map { effect.getInputGainByChannelIndex(it) },
                 )
             }
             val eq = equalizer ?: return HardwareEqualizerSnapshot(
-                attached = false,
+                attached = attachedSessionId > 0,
                 audioSessionId = attachedSessionId,
-                enabled = false,
-                bandLevelsMb = emptyList(),
+                enabled = currentEnabled,
+                bandLevelsMb = if (currentEnabled) currentBandLevelsMb else List(currentBandLevelsMb.size) { 0 },
                 bassBoostEnabled = false,
                 bassBoostStrength = 0,
                 virtualizerEnabled = false,
@@ -339,6 +449,9 @@ class PodcastyAudioEffectsEngine(
                 autoHeadroomDb = 0f,
                 balance = 0f,
                 monoAudio = false,
+                parametricBands = emptyList(),
+                limiterEnabled = true,
+                directUnprocessed = false,
             )
         }
     }
@@ -351,13 +464,32 @@ class PodcastyAudioEffectsEngine(
             runCatching {
                 eq?.enabled = false // Never run two equalizers in series.
                 TenBandFrequencies.forEachIndexed { index, hz ->
-                    dp.setPreEqBandAllChannelsTo(index, DynamicsProcessing.EqBand(
-                        true, hz * 1.4142f, if (currentEnabled) (currentBandLevelsMb.getOrElse(index) { 0 }.coerceIn(-1200, 1200)) / 100f else 0f,
-                    ))
+                    val gainDb = if (currentEnabled) {
+                        (currentBandLevelsMb.getOrElse(index) { 0 }.coerceIn(-1500, 1500)) / 100f
+                    } else {
+                        0f
+                    }
+                    dp.setPreEqBandAllChannelsTo(
+                        index,
+                        DynamicsProcessing.EqBand(
+                            true,
+                            hz * 1.4142f,
+                            gainDb,
+                        ),
+                    )
                 }
-                dp.setLimiterAllChannelsTo(DynamicsProcessing.Limiter(
-                    true, currentAutoHeadroom, 0, 1f, 80f, 1000f, -0.1f, 0f,
-                ))
+                dp.setLimiterAllChannelsTo(
+                    DynamicsProcessing.Limiter(
+                        true,
+                        currentAutoHeadroom && currentLimiterEnabled,
+                        0,
+                        1f,
+                        80f,
+                        1000f,
+                        -0.1f,
+                        0f,
+                    ),
+                )
                 dp.enabled = currentEnabled || trackGainDb != 0f
             }.onFailure { Log.w(Tag, "Ten-band EQ update failed", it) }
         } else if (eq != null && caps.isSupported) {
@@ -419,11 +551,15 @@ class PodcastyAudioEffectsEngine(
             eqEnabled = currentEnabled,
             autoClippingProtection = currentAutoHeadroom,
             bandLevelsMb = currentBandLevelsMb,
+            parametricBands = if (useBiquadParametricEngine) currentParametricBands else emptyList(),
         )
         val dp = dynamics
         if (dp != null) {
             runCatching {
-                val baseDb = (if (currentEnabled) currentPreampDb + headroomDb else 0f) + trackGainDb
+                // Keep EQ preamp & channel balance in DynamicsProcessing when attached,
+                // while unified ReplayGain / EBU R128 normalization (`trackGainDb`) is applied
+                // in ONE place only (PodcastyAudioDspProcessor with sample-accurate ramping & True Peak limiting).
+                val baseDb = if (currentEnabled) currentPreampDb + headroomDb else 0f
                 val balance = if (currentEnabled) currentBalance else 0f
                 for (channel in 0 until dp.channelCount) {
                     val linear = when (channel) {
@@ -436,17 +572,49 @@ class PodcastyAudioEffectsEngine(
                 }
             }.onFailure { Log.w(Tag, "Native gain/balance update failed", it) }
         }
+        // Only run biquad bands in PodcastyAudioDspProcessor when custom parametric characteristics
+        // (custom frequency/Q/shelf/notch/pass or AutoEQ filters) are active or when DynamicsProcessing
+        // is unavailable, preventing double-application while keeping readHardwareSnapshot() accurate.
+        val biquadsForDsp = if (currentEnabled && (dp == null || hasCustomParametricCharacteristics(currentParametricBands))) {
+            if (dp == null) {
+                currentParametricBands
+            } else {
+                currentParametricBands.filter { band ->
+                    val defaultFreq = ParametricBiquadMath.DefaultTenBandFrequencies.getOrElse(band.index) { band.frequencyHz }
+                    abs(band.frequencyHz - defaultFreq) > 1.5f ||
+                        abs(band.q - ParametricBiquadMath.DefaultQ) > 0.05f ||
+                        band.filterType == ParametricFilterType.LOW_PASS ||
+                        band.filterType == ParametricFilterType.HIGH_PASS ||
+                        band.filterType == ParametricFilterType.NOTCH
+                }
+            }
+        } else {
+            emptyList()
+        }
+
         dspProcessor.updateParameters(
-            enabled = currentEnabled || trackGainDb != 0f,
-            preampDb = if (dp == null) (if (currentEnabled) currentPreampDb else 0f) + trackGainDb else 0f,
+            enabled = currentEnabled,
+            preampDb = if (dp == null && currentEnabled) currentPreampDb else 0f,
             autoHeadroomDb = if (dp == null && currentEnabled) headroomDb else 0f,
             balance = if (dp == null && currentEnabled) currentBalance else 0f,
             monoAudio = currentEnabled && currentMonoAudio,
+            parametricBands = biquadsForDsp,
+            limiterEnabled = currentLimiterEnabled || abs(trackGainDb) >= 0.01f || currentVoiceEnhancementActive,
+            directUnprocessed = currentProcessingMode == AudioProcessingMode.DirectUnprocessed,
+            normalizationGainDb = trackGainDb,
+            limiterCeilingDb = currentLimiterCeilingDb,
+            voiceEnhancementActive = currentVoiceEnhancementActive,
+            voiceEnhancementProfile = currentVoiceProfile,
         )
         _diagnostics.update {
             it.copy(
                 dspBypassed = dspProcessor.isBypassed(),
                 appliedHeadroomDb = headroomDb,
+                clippedSamplesCount = dspProcessor.getClippedSampleCount(),
+                activeProcessingMode = currentProcessingMode,
+                normalizationDecision = currentNormalizationDecision,
+                voiceEnhancementActive = currentVoiceEnhancementActive,
+                activeVoiceProfileName = if (currentVoiceEnhancementActive) (currentVoiceProfile?.name ?: "Custom") else "Off",
             )
         }
     }

@@ -814,12 +814,18 @@ interface PodcastyDao {
     @Query("DELETE FROM excluded_folders WHERE folderKey = :folderKey")
     suspend fun deleteExcludedFolder(folderKey: String)
 
-    // Multiple Persistent Music Queues
-    @Query("SELECT * FROM music_queues ORDER BY isActive DESC, createdAt ASC")
+    // Multiple Persistent Music & Podcast Queues
+    @Query("SELECT * FROM music_queues ORDER BY queueDomain ASC, isActive DESC, createdAt ASC")
     fun observeMusicQueues(): Flow<List<MusicQueueEntity>>
 
-    @Query("SELECT * FROM music_queues ORDER BY isActive DESC, createdAt ASC")
+    @Query("SELECT * FROM music_queues WHERE queueDomain = :domain ORDER BY isActive DESC, createdAt ASC")
+    fun observeQueuesByDomain(domain: String): Flow<List<MusicQueueEntity>>
+
+    @Query("SELECT * FROM music_queues ORDER BY queueDomain ASC, isActive DESC, createdAt ASC")
     suspend fun getMusicQueues(): List<MusicQueueEntity>
+
+    @Query("SELECT * FROM music_queues WHERE queueDomain = :domain ORDER BY isActive DESC, createdAt ASC")
+    suspend fun getQueuesByDomain(domain: String): List<MusicQueueEntity>
 
     @Query("SELECT * FROM music_queue_items ORDER BY queueId ASC, position ASC")
     fun observeAllMusicQueueItems(): Flow<List<MusicQueueItemEntity>>
@@ -830,7 +836,10 @@ interface PodcastyDao {
     @Insert(onConflict = OnConflictStrategy.REPLACE)
     suspend fun upsertMusicQueue(queue: MusicQueueEntity)
 
-    @Query("UPDATE music_queues SET isActive = CASE WHEN id = :queueId THEN 1 ELSE 0 END")
+    @Query("UPDATE music_queues SET isActive = CASE WHEN id = :queueId THEN 1 ELSE 0 END WHERE queueDomain = :domain")
+    suspend fun setActiveQueueFlagForDomain(queueId: String, domain: String)
+
+    @Query("UPDATE music_queues SET isActive = CASE WHEN id = :queueId THEN 1 ELSE 0 END WHERE queueDomain = (SELECT COALESCE((SELECT queueDomain FROM music_queues WHERE id = :queueId), 'MUSIC'))")
     suspend fun setActiveMusicQueueFlag(queueId: String)
 
     @Query("UPDATE music_queues SET name = :name, updatedAt = :updatedAt WHERE id = :queueId")
@@ -873,6 +882,7 @@ interface PodcastyDao {
             repeatMode = :repeatMode,
             currentEpisodeId = :currentEpisodeId,
             currentPositionMs = :currentPositionMs,
+            playbackSpeed = :playbackSpeed,
             updatedAt = :updatedAt
         WHERE id = :queueId
         """,
@@ -884,6 +894,7 @@ interface PodcastyDao {
         currentEpisodeId: String?,
         currentPositionMs: Long,
         updatedAt: Long,
+        playbackSpeed: Float = 1.0f,
     )
 
     @Query("SELECT * FROM collections ORDER BY isSystem DESC, createdAt ASC")
@@ -1294,4 +1305,233 @@ interface PodcastyDao {
         deleteAllDemoHosts()
         deleteAllDemoCategories()
     }
+
+    // --- Bookmarks, Personal Notes, Transcript Quotes, Repeat Ranges & Highlight Collections (Room v10) ---
+
+    @Query("SELECT * FROM media_bookmarks WHERE episodeId = :episodeId ORDER BY positionMs ASC, createdAt ASC")
+    fun observeMediaBookmarksForEpisode(episodeId: String): Flow<List<MediaBookmarkEntity>>
+
+    @Query("SELECT * FROM media_bookmarks ORDER BY createdAt DESC")
+    fun observeAllMediaBookmarks(): Flow<List<MediaBookmarkEntity>>
+
+    @Query("SELECT * FROM media_bookmarks WHERE episodeId = :episodeId ORDER BY positionMs ASC")
+    suspend fun getMediaBookmarksForEpisode(episodeId: String): List<MediaBookmarkEntity>
+
+    @Query("SELECT * FROM media_bookmarks WHERE id = :id LIMIT 1")
+    suspend fun getMediaBookmarkById(id: String): MediaBookmarkEntity?
+
+    @Insert(onConflict = OnConflictStrategy.REPLACE)
+    suspend fun upsertMediaBookmark(bookmark: MediaBookmarkEntity)
+
+    @Query("DELETE FROM media_bookmarks WHERE id = :id")
+    suspend fun deleteMediaBookmarkById(id: String)
+
+    @Query("SELECT * FROM timestamped_notes WHERE episodeId = :episodeId AND isDraft = 0 ORDER BY isPinned DESC, startPositionMs ASC, updatedAt DESC")
+    fun observeNotesForEpisode(episodeId: String): Flow<List<TimestampedNoteEntity>>
+
+    @Query("SELECT * FROM timestamped_notes WHERE isDraft = 0 ORDER BY isPinned DESC, updatedAt DESC")
+    fun observeAllNotes(): Flow<List<TimestampedNoteEntity>>
+
+    @Query("SELECT * FROM timestamped_notes WHERE episodeId = :episodeId AND isDraft = 1 ORDER BY updatedAt DESC LIMIT 1")
+    suspend fun getDraftNoteForEpisode(episodeId: String): TimestampedNoteEntity?
+
+    @Query("DELETE FROM timestamped_notes WHERE episodeId = :episodeId AND isDraft = 1")
+    suspend fun deleteDraftNotesForEpisode(episodeId: String)
+
+    @Query("SELECT * FROM timestamped_notes WHERE id = :id LIMIT 1")
+    suspend fun getNoteById(id: String): TimestampedNoteEntity?
+
+    @Insert(onConflict = OnConflictStrategy.REPLACE)
+    suspend fun upsertTimestampedNote(note: TimestampedNoteEntity)
+
+    @Query("DELETE FROM timestamped_notes WHERE id = :id")
+    suspend fun deleteTimestampedNoteById(id: String)
+
+    @Query("SELECT * FROM transcript_quotes WHERE episodeId = :episodeId ORDER BY startPositionMs ASC, createdAt ASC")
+    fun observeQuotesForEpisode(episodeId: String): Flow<List<TranscriptQuoteEntity>>
+
+    @Query("SELECT * FROM transcript_quotes ORDER BY createdAt DESC")
+    fun observeAllQuotes(): Flow<List<TranscriptQuoteEntity>>
+
+    @Query("SELECT * FROM transcript_quotes WHERE id = :id LIMIT 1")
+    suspend fun getQuoteById(id: String): TranscriptQuoteEntity?
+
+    @Insert(onConflict = OnConflictStrategy.REPLACE)
+    suspend fun upsertTranscriptQuote(quote: TranscriptQuoteEntity)
+
+    @Query("DELETE FROM transcript_quotes WHERE id = :id")
+    suspend fun deleteTranscriptQuoteById(id: String)
+
+    @Query("SELECT * FROM repeat_ranges WHERE episodeId = :episodeId ORDER BY startPositionMs ASC")
+    fun observeRepeatRangesForEpisode(episodeId: String): Flow<List<RepeatRangeEntity>>
+
+    @Query("SELECT * FROM repeat_ranges ORDER BY updatedAt DESC")
+    fun observeAllRepeatRanges(): Flow<List<RepeatRangeEntity>>
+
+    @Query("SELECT * FROM repeat_ranges WHERE id = :id LIMIT 1")
+    suspend fun getRepeatRangeById(id: String): RepeatRangeEntity?
+
+    @Insert(onConflict = OnConflictStrategy.REPLACE)
+    suspend fun upsertRepeatRange(range: RepeatRangeEntity)
+
+    @Query("DELETE FROM repeat_ranges WHERE id = :id")
+    suspend fun deleteRepeatRangeById(id: String)
+
+    @Query("SELECT * FROM highlight_collections ORDER BY isPinned DESC, isFavorite DESC, updatedAt DESC, name ASC")
+    fun observeHighlightCollections(): Flow<List<HighlightCollectionEntity>>
+
+    @Query("SELECT * FROM highlight_collections ORDER BY isPinned DESC, isFavorite DESC, updatedAt DESC, name ASC")
+    suspend fun getAllHighlightCollections(): List<HighlightCollectionEntity>
+
+    @Query("SELECT * FROM highlight_collections WHERE id = :id LIMIT 1")
+    suspend fun getHighlightCollectionById(id: String): HighlightCollectionEntity?
+
+    @Insert(onConflict = OnConflictStrategy.REPLACE)
+    suspend fun upsertHighlightCollection(collection: HighlightCollectionEntity)
+
+    @Query("DELETE FROM highlight_collections WHERE id = :collectionId")
+    suspend fun deleteHighlightCollectionById(collectionId: String)
+
+    @Query("SELECT * FROM highlight_collection_items ORDER BY position ASC, addedAt DESC")
+    fun observeAllHighlightCollectionItems(): Flow<List<HighlightCollectionItemEntity>>
+
+    @Query("SELECT * FROM highlight_collection_items WHERE collectionId = :collectionId ORDER BY position ASC, addedAt DESC")
+    fun observeHighlightCollectionItems(collectionId: String): Flow<List<HighlightCollectionItemEntity>>
+
+    @Query("SELECT * FROM highlight_collection_items WHERE collectionId = :collectionId ORDER BY position ASC")
+    suspend fun getHighlightCollectionItems(collectionId: String): List<HighlightCollectionItemEntity>
+
+    @Insert(onConflict = OnConflictStrategy.REPLACE)
+    suspend fun upsertHighlightCollectionItem(item: HighlightCollectionItemEntity)
+
+    @Query("DELETE FROM highlight_collection_items WHERE collectionId = :collectionId AND itemType = :itemType AND itemId = :itemId")
+    suspend fun removeHighlightCollectionItem(collectionId: String, itemType: String, itemId: String)
+
+    @Query("DELETE FROM highlight_collection_items WHERE itemType = :itemType AND itemId = :itemId")
+    suspend fun removeHighlightItemFromAllCollections(itemType: String, itemId: String)
+
+    @Query("DELETE FROM highlight_collection_items WHERE collectionId = :collectionId")
+    suspend fun clearHighlightCollectionItems(collectionId: String)
+
+    @Transaction
+    suspend fun deleteHighlightCollectionPreserveItems(collectionId: String) {
+        clearHighlightCollectionItems(collectionId)
+        deleteHighlightCollectionById(collectionId)
+    }
+
+    @Query("UPDATE media_bookmarks SET episodeId = :newEpisodeId, episodeTitle = :newTitle WHERE mediaSignature = :mediaSignature AND episodeId != :newEpisodeId")
+    suspend fun relinkBookmarksBySignature(mediaSignature: String, newEpisodeId: String, newTitle: String): Int
+
+    @Query("UPDATE timestamped_notes SET episodeId = :newEpisodeId, episodeTitle = :newTitle WHERE mediaSignature = :mediaSignature AND episodeId != :newEpisodeId")
+    suspend fun relinkNotesBySignature(mediaSignature: String, newEpisodeId: String, newTitle: String): Int
+
+    @Query("UPDATE transcript_quotes SET episodeId = :newEpisodeId, episodeTitle = :newTitle WHERE mediaSignature = :mediaSignature AND episodeId != :newEpisodeId")
+    suspend fun relinkQuotesBySignature(mediaSignature: String, newEpisodeId: String, newTitle: String): Int
+
+    @Query("UPDATE repeat_ranges SET episodeId = :newEpisodeId, episodeTitle = :newTitle WHERE mediaSignature = :mediaSignature AND episodeId != :newEpisodeId")
+    suspend fun relinkRepeatRangesBySignature(mediaSignature: String, newEpisodeId: String, newTitle: String): Int
+
+    @Transaction
+    suspend fun relinkAllHighlightsBySignature(mediaSignature: String, newEpisodeId: String, newTitle: String): Int {
+        if (mediaSignature.isBlank()) return 0
+        var total = 0
+        total += relinkBookmarksBySignature(mediaSignature, newEpisodeId, newTitle)
+        total += relinkNotesBySignature(mediaSignature, newEpisodeId, newTitle)
+        total += relinkQuotesBySignature(mediaSignature, newEpisodeId, newTitle)
+        total += relinkRepeatRangesBySignature(mediaSignature, newEpisodeId, newTitle)
+        return total
+    }
+
+    // --- Audio Loudness Cache, Voice Enhancement Profiles & Transcript Word Search (Room v11) ---
+
+    @Query("SELECT * FROM audio_loudness_cache WHERE episodeId = :episodeId LIMIT 1")
+    suspend fun getAudioLoudnessByEpisodeId(episodeId: String): AudioLoudnessEntity?
+
+    @Query("SELECT * FROM audio_loudness_cache WHERE sourceUri = :sourceUri AND sourceUri != '' ORDER BY analyzedAt DESC LIMIT 1")
+    suspend fun getAudioLoudnessBySourceUri(sourceUri: String): AudioLoudnessEntity?
+
+    @Insert(onConflict = OnConflictStrategy.REPLACE)
+    suspend fun upsertAudioLoudness(entity: AudioLoudnessEntity)
+
+    @Query("DELETE FROM audio_loudness_cache")
+    suspend fun clearAudioLoudnessCache()
+
+    @Query("SELECT * FROM voice_enhancement_profiles ORDER BY updatedAt DESC, name ASC")
+    fun observeVoiceEnhancementProfiles(): Flow<List<VoiceEnhancementProfileEntity>>
+
+    @Query("SELECT * FROM voice_enhancement_profiles ORDER BY updatedAt DESC, name ASC")
+    suspend fun getAllVoiceEnhancementProfiles(): List<VoiceEnhancementProfileEntity>
+
+    @Insert(onConflict = OnConflictStrategy.REPLACE)
+    suspend fun upsertVoiceEnhancementProfile(profile: VoiceEnhancementProfileEntity)
+
+    @Query("DELETE FROM voice_enhancement_profiles WHERE id = :profileId")
+    suspend fun deleteVoiceEnhancementProfile(profileId: String)
+
+    @Query("SELECT contentHash FROM transcript_search_segments WHERE episodeId = :episodeId LIMIT 1")
+    suspend fun getIndexedTranscriptContentHash(episodeId: String): String?
+
+    @Query("SELECT COUNT(*) FROM transcript_search_segments WHERE episodeId = :episodeId")
+    suspend fun getIndexedTranscriptSegmentCount(episodeId: String): Int
+
+    @Query("DELETE FROM transcript_search_segments WHERE episodeId = :episodeId")
+    suspend fun deleteTranscriptSearchSegmentsForEpisode(episodeId: String)
+
+    @Insert(onConflict = OnConflictStrategy.REPLACE)
+    suspend fun insertTranscriptSearchSegments(segments: List<TranscriptSearchSegmentEntity>)
+
+    @Transaction
+    suspend fun replaceTranscriptSearchSegmentsForEpisode(
+        episodeId: String,
+        segments: List<TranscriptSearchSegmentEntity>,
+    ) {
+        deleteTranscriptSearchSegmentsForEpisode(episodeId)
+        for (chunk in segments.chunked(400)) {
+            insertTranscriptSearchSegments(chunk)
+        }
+    }
+
+    @Query(
+        """
+        SELECT * FROM transcript_search_segments
+        WHERE episodeId = :episodeId
+          AND (text LIKE '%' || :query || '%' COLLATE NOCASE OR COALESCE(speaker, '') LIKE '%' || :query || '%' COLLATE NOCASE)
+        ORDER BY startMs ASC, cueIndex ASC
+        LIMIT :limit
+        """,
+    )
+    suspend fun searchTranscriptSegmentsInEpisode(
+        episodeId: String,
+        query: String,
+        limit: Int = 250,
+    ): List<TranscriptSearchSegmentEntity>
+
+    @Query(
+        """
+        SELECT * FROM transcript_search_segments
+        WHERE text LIKE '%' || :query || '%' COLLATE NOCASE
+           OR COALESCE(speaker, '') LIKE '%' || :query || '%' COLLATE NOCASE
+        ORDER BY episodeId ASC, startMs ASC, cueIndex ASC
+        LIMIT :limit
+        """,
+    )
+    suspend fun searchTranscriptSegmentsAllEpisodes(
+        query: String,
+        limit: Int = 400,
+    ): List<TranscriptSearchSegmentEntity>
+
+    @Query("SELECT * FROM transcript_search_segments WHERE id IN (:segmentIds) ORDER BY episodeId ASC, startMs ASC, cueIndex ASC")
+    suspend fun getTranscriptSearchSegmentsByIds(segmentIds: List<String>): List<TranscriptSearchSegmentEntity>
+
+    @Query(
+        """
+        SELECT * FROM episodes
+        WHERE contentType = 'PODCAST'
+           OR sourceType IN ('rss_podcast', 'youtube_ref', 'demo')
+           OR (transcriptLrc IS NOT NULL AND transcriptLrc != '')
+        ORDER BY COALESCE(lastPlayedAt, publishedAt) DESC
+        LIMIT :limit
+        """,
+    )
+    suspend fun getPodcastEpisodesForTranscriptIndexing(limit: Int = 500): List<EpisodeEntity>
 }

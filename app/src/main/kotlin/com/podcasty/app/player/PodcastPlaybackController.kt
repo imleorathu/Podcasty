@@ -30,6 +30,7 @@ import com.google.common.util.concurrent.ListenableFuture
 import com.podcasty.app.audio.AudioFormatCatalog
 import com.podcasty.app.data.PodcastPreferencesRepository
 import com.podcasty.app.domain.Episode
+import com.podcasty.app.domain.MediaContentType
 import com.podcasty.app.domain.MediaSourceType
 import com.podcasty.app.domain.MusicQueue
 import com.podcasty.app.domain.PlaybackItem
@@ -41,6 +42,9 @@ import com.podcasty.app.domain.RepeatMode
 import com.podcasty.app.domain.SleepTimerPreset
 import com.podcasty.app.domain.SleepTimerRequest
 import com.podcasty.app.domain.SleepTimerState
+import com.podcasty.app.highlights.AbRepeatState
+import com.podcasty.app.highlights.MinAbRepeatDurationMs
+import com.podcasty.app.highlights.formatMillisecondTimestamp
 import com.podcasty.app.storage.UsbStorageEvent
 import com.podcasty.app.storage.UsbStorageMonitor
 import com.podcasty.app.podcast.YouTubeCaptionExtractionResult
@@ -117,6 +121,9 @@ class PodcastPlaybackController(
     private val _queue = MutableStateFlow(PlaybackQueueSnapshot())
     val queue: StateFlow<PlaybackQueueSnapshot> = _queue.asStateFlow()
 
+    private val _activeQueueDomain = MutableStateFlow(MediaContentType.Music)
+    val activeQueueDomain: StateFlow<MediaContentType> = _activeQueueDomain.asStateFlow()
+
     val musicQueues: StateFlow<List<MusicQueue>> = repository.observeMusicQueues()
         .stateIn(scope, SharingStarted.WhileSubscribed(5_000L), emptyList())
 
@@ -132,6 +139,11 @@ class PodcastPlaybackController(
 
     private val _playbackSpeed = MutableStateFlow(1.0f)
     val playbackSpeed: StateFlow<Float> = _playbackSpeed.asStateFlow()
+
+    private val _abRepeatState = MutableStateFlow(AbRepeatState())
+    val abRepeatState: StateFlow<AbRepeatState> = _abRepeatState.asStateFlow()
+    private var abLoopDelayJob: Job? = null
+    private var lastAbLoopTriggerElapsedMs: Long = 0L
 
     private val _uiNotices = MutableSharedFlow<PlaybackUiNotice>(extraBufferCapacity = 8)
     val uiNotices: SharedFlow<PlaybackUiNotice> = _uiNotices.asSharedFlow()
@@ -174,9 +186,10 @@ class PodcastPlaybackController(
     private var preferredTranscriptLanguage: String = "en"
     private var showLockScreenCaptions: Boolean = false
     private var showTranscriptNotification: Boolean = false
-    private var showLockScreenLyrics: Boolean = true
+    private var showLockScreenLyrics: Boolean = false
     private var lockScreenLyricsExpanded: Boolean = true
     private var showLyricsTranslation: Boolean = true
+    private var lyricsSyncOffsetMs: Long = 0L
     @Volatile
     private var isScreenInteractive: Boolean = true
     private var screenStateReceiverRegistered: Boolean = false
@@ -413,6 +426,14 @@ class PodcastPlaybackController(
                 showLockScreenLyrics = settings.showLockScreenLyrics
                 lockScreenLyricsExpanded = settings.lockScreenLyricsExpanded
                 showLyricsTranslation = settings.showLyricsTranslation
+                val nextOffsetMs = settings.lyricsSyncOffsetMs.toLong()
+                if (lyricsSyncOffsetMs != nextOffsetMs) {
+                    lyricsSyncOffsetMs = nextOffsetMs
+                    captionSyncEngine.setSyncOffsetMs(
+                        offsetMs = nextOffsetMs,
+                        currentPositionMs = effectiveCurrentPositionMs(),
+                    )
+                }
                 if (currentItem == null) {
                     _playbackSpeed.value = settings.defaultPlaybackSpeed
                 }
@@ -480,14 +501,28 @@ class PodcastPlaybackController(
         restoreSessionJob?.cancel()
         restoreSessionJob = scope.launch {
             repository.ensureSeeded()
-            val activeQueue = repository.ensureDefaultMusicQueue()
+            repository.ensureDefaultMusicQueue()
+            repository.ensureDefaultPodcastQueue()
             val settings = preferences.settings.first()
+            val savedDomain = MediaContentType.fromKey(settings.activeQueueDomain)
+            val activeQueue = repository.ensureDefaultQueueForDomain(savedDomain)
+            _activeQueueDomain.value = savedDomain
+            val domainSpeed = if (savedDomain == MediaContentType.Podcast) {
+                activeQueue.playbackSpeed.takeIf { it in 0.5f..2.5f } ?: settings.podcastPlaybackSpeed
+            } else {
+                activeQueue.playbackSpeed.takeIf { it in 0.5f..2.5f } ?: settings.musicPlaybackSpeed
+            }
+            _playbackSpeed.value = domainSpeed
+            mediaController?.playbackParameters = PlaybackParameters(domainSpeed)
+
             if (!settings.resumePreviousPlayback) {
                 _queue.value = PlaybackQueueSnapshot(
                     activeQueueId = activeQueue.id,
                     activeQueueName = activeQueue.name,
                     shuffle = activeQueue.shuffle,
                     repeatMode = activeQueue.repeatMode,
+                    queueDomain = savedDomain,
+                    playbackSpeed = domainSpeed,
                 )
                 return@launch
             }
@@ -505,14 +540,22 @@ class PodcastPlaybackController(
                         currentIndex = idx,
                         shuffle = activeQueue.shuffle,
                         repeatMode = activeQueue.repeatMode,
+                        queueDomain = savedDomain,
+                        playbackSpeed = domainSpeed,
                     )
                     val startPos = activeQueue.currentPositionMs.takeIf { it > 0L } ?: episode.playbackPositionMs
                     prepareEpisode(episode, autoPlay = false, startPositionMs = startPos)
                     return@launch
                 }
             }
-            val lastId = settings.lastEpisodeId ?: return@launch
+            val lastId = when (savedDomain) {
+                MediaContentType.Podcast -> settings.lastPodcastEpisodeId ?: settings.lastEpisodeId
+                MediaContentType.Music -> settings.lastMusicEpisodeId ?: settings.lastEpisodeId
+            } ?: return@launch
             val episode = repository.getEpisodeById(lastId) ?: return@launch
+            val effectiveDomain = episode.contentType
+            val domainQueue = repository.ensureDefaultQueueForDomain(effectiveDomain)
+            _activeQueueDomain.value = effectiveDomain
             val allInPodcast = repository.getEpisodesByIds(listOf(lastId))
                 .ifEmpty { listOf(episode) }
                 .map { it.id }
@@ -520,15 +563,69 @@ class PodcastPlaybackController(
             originalQueueIds = queueIds
             val index = queueIds.indexOf(lastId).coerceAtLeast(0)
             _queue.value = PlaybackQueueSnapshot(
-                activeQueueId = activeQueue.id,
-                activeQueueName = activeQueue.name,
+                activeQueueId = domainQueue.id,
+                activeQueueName = domainQueue.name,
                 activeEpisodeIds = queueIds,
                 currentIndex = index,
-                shuffle = activeQueue.shuffle,
-                repeatMode = activeQueue.repeatMode,
+                shuffle = domainQueue.shuffle,
+                repeatMode = domainQueue.repeatMode,
+                queueDomain = effectiveDomain,
+                playbackSpeed = domainSpeed,
             )
             persistActiveQueueSnapshot()
             prepareEpisode(episode, autoPlay = false, startPositionMs = episode.playbackPositionMs)
+        }
+    }
+
+    /**
+     * Persists the active queue's current playback state (episode, position, speed, shuffle, repeat)
+     * before switching between the Music Queue and the Podcast Queue so neither queue overwrites the other.
+     */
+    private suspend fun checkpointActiveQueueBeforeDomainSwitch(targetDomain: MediaContentType) {
+        val currentSnap = _queue.value
+        val currentPos = effectiveCurrentPositionMs()
+        if (currentSnap.activeEpisodeIds.isNotEmpty() && currentSnap.activeQueueId.isNotBlank()) {
+            persistCurrentPosition(markPlayed = false, overridePositionMs = currentPos)
+            repository.replaceMusicQueueItems(currentSnap.activeQueueId, currentSnap.activeEpisodeIds)
+            repository.updateMusicQueuePlaybackState(
+                queueId = currentSnap.activeQueueId,
+                shuffle = currentSnap.shuffle,
+                repeatMode = currentSnap.repeatMode,
+                currentEpisodeId = currentSnap.currentEpisodeId ?: currentEpisode?.id,
+                currentPositionMs = currentPos,
+                playbackSpeed = _playbackSpeed.value,
+            )
+        }
+        if (currentSnap.queueDomain != targetDomain) {
+            _activeQueueDomain.value = targetDomain
+            preferences.setActiveQueueDomain(targetDomain.key)
+            val settings = preferences.settings.first()
+            val targetQueue = repository.ensureDefaultQueueForDomain(targetDomain)
+            val restoredSpeed = if (targetDomain == MediaContentType.Podcast) {
+                targetQueue.playbackSpeed.takeIf { it != 1.0f } ?: settings.podcastPlaybackSpeed
+            } else {
+                targetQueue.playbackSpeed.takeIf { it != 1.0f } ?: settings.musicPlaybackSpeed
+            }.coerceIn(0.5f, 2.5f)
+            if (_playbackSpeed.value != restoredSpeed) {
+                _playbackSpeed.value = restoredSpeed
+                mediaController?.playbackParameters = PlaybackParameters(restoredSpeed)
+            }
+        }
+    }
+
+    /**
+     * Switches between the active Music Queue and Podcast Queue without losing the previous queue's
+     * track/episode, position, speed, or queue order.
+     */
+    fun switchQueueDomain(targetDomain: MediaContentType, autoPlay: Boolean = false) {
+        if (_queue.value.queueDomain == targetDomain && _activeQueueDomain.value == targetDomain) return
+        pauseRequested = !autoPlay
+        prepareEpisodeJob?.cancel()
+        prepareEpisodeJob = scope.launch {
+            flushListeningSession(completed = false, skipped = false)
+            checkpointActiveQueueBeforeDomainSwitch(targetDomain)
+            val targetQueue = repository.ensureDefaultQueueForDomain(targetDomain)
+            switchToQueueInternal(targetQueue.id, autoPlay = autoPlay)
         }
     }
 
@@ -538,7 +635,15 @@ class PodcastPlaybackController(
         onLocalPlaybackStarting?.invoke()
         prepareEpisodeJob?.cancel()
         prepareEpisodeJob = scope.launch {
-            val activeQueue = repository.ensureDefaultMusicQueue()
+            val targetEpisode = repository.getEpisodeById(episodeId)
+            val targetDomain = targetEpisode?.contentType ?: _activeQueueDomain.value
+            if (_queue.value.queueDomain != targetDomain) {
+                flushListeningSession(completed = false, skipped = false)
+                checkpointActiveQueueBeforeDomainSwitch(targetDomain)
+            } else {
+                _activeQueueDomain.value = targetDomain
+            }
+            val activeQueue = repository.ensureDefaultQueueForDomain(targetDomain)
             val (boundedOriginal, activeIds) = withContext(Dispatchers.Default) {
                 val baseQueue = contextEpisodeIds.distinct().ifEmpty { listOf(episodeId) }
                 val safeQueue = if (episodeId in baseQueue) baseQueue else listOf(episodeId) + baseQueue
@@ -559,8 +664,11 @@ class PodcastPlaybackController(
                 activeEpisodeIds = activeIds,
                 currentIndex = startIndex,
                 shuffle = shuffle,
+                repeatMode = activeQueue.repeatMode,
+                queueDomain = targetDomain,
+                playbackSpeed = _playbackSpeed.value,
             )
-            persistActiveQueueSnapshot()
+            persistActiveQueueSnapshot(immediate = true)
             loadEpisodeAtCurrentIndex(autoPlay = true, isSkip = currentEpisode != null)
         }
     }
@@ -579,6 +687,72 @@ class PodcastPlaybackController(
         val distinct = episodeIds.distinct()
         val firstId = if (shuffle) distinct.random() else distinct.first()
         playEpisode(firstId, distinct, shuffle = shuffle)
+    }
+
+    /**
+     * Opens or jumps to an episode at [targetPositionMs] while preserving the current play/pause state
+     * (so selecting a saved bookmark/note while paused seeks without unexpected autoplay, and optionally
+     * configures an A–B repeat loop if [abLoopEndMs] is provided).
+     */
+    fun openEpisodeAtPositionPreservingPlayState(
+        episodeId: String,
+        targetPositionMs: Long,
+        abLoopEndMs: Long? = null,
+        abLoopLabel: String? = null,
+    ) {
+        val clampedTarget = targetPositionMs.coerceAtLeast(0L)
+        val isCurrentlyPlaying = _playbackState.value is PlaybackState.Playing
+        if (currentItem?.episodeId == episodeId) {
+            seekTo(clampedTarget)
+            if (abLoopEndMs != null && abLoopEndMs > clampedTarget + MinAbRepeatDurationMs) {
+                configureAbRepeat(
+                    startMs = clampedTarget,
+                    endMs = abLoopEndMs,
+                    label = abLoopLabel.orEmpty(),
+                    seekToStart = false,
+                )
+            }
+            return
+        }
+        restoreSessionJob?.cancel()
+        prepareEpisodeJob?.cancel()
+        prepareEpisodeJob = scope.launch {
+            val episode = repository.getEpisodeById(episodeId) ?: return@launch
+            val targetDomain = episode.contentType
+            if (_queue.value.queueDomain != targetDomain) {
+                checkpointActiveQueueBeforeDomainSwitch(targetDomain)
+            }
+            val activeQueue = repository.ensureDefaultQueueForDomain(targetDomain)
+            val currentIds = if (_queue.value.queueDomain == targetDomain) {
+                _queue.value.activeEpisodeIds
+            } else {
+                activeQueue.episodeIds
+            }
+            val nextIds = if (episodeId in currentIds) currentIds else listOf(episodeId) + currentIds
+            val idx = nextIds.indexOf(episodeId).coerceAtLeast(0)
+            _queue.value = _queue.value.copy(
+                activeQueueId = activeQueue.id,
+                activeQueueName = activeQueue.name,
+                activeEpisodeIds = nextIds,
+                currentIndex = idx,
+                queueDomain = targetDomain,
+                playbackSpeed = _playbackSpeed.value,
+            )
+            persistActiveQueueSnapshot(immediate = true)
+            prepareEpisode(
+                episode = episode,
+                autoPlay = isCurrentlyPlaying,
+                startPositionMs = clampedTarget,
+            )
+            if (abLoopEndMs != null && abLoopEndMs > clampedTarget + MinAbRepeatDurationMs) {
+                configureAbRepeat(
+                    startMs = clampedTarget,
+                    endMs = abLoopEndMs,
+                    label = abLoopLabel.orEmpty(),
+                    seekToStart = false,
+                )
+            }
+        }
     }
 
     /**
@@ -651,6 +825,17 @@ class PodcastPlaybackController(
         captionSyncEngine.loadDocument(doc, initialPositionMs = pos)
         syncLyricsAndCaptionNotifications()
         scope.launch { preferences.setPreferredTranscriptLanguage(language) }
+    }
+
+    fun setLyricsSyncOffsetMs(offsetMs: Int) {
+        val clamped = offsetMs.coerceIn(-10_000, 10_000)
+        lyricsSyncOffsetMs = clamped.toLong()
+        captionSyncEngine.setSyncOffsetMs(
+            offsetMs = clamped.toLong(),
+            currentPositionMs = effectiveCurrentPositionMs(),
+        )
+        syncLyricsAndCaptionNotifications()
+        scope.launch { preferences.setLyricsSyncOffsetMs(clamped) }
     }
 
     fun refreshTranscriptForCurrentEpisode() {
@@ -737,40 +922,64 @@ class PodcastPlaybackController(
     }
 
     fun playNext(episodeId: String) {
-        val snapshot = _queue.value
-        if (snapshot.activeEpisodeIds.isEmpty()) {
-            playEpisode(episodeId)
-            return
+        scope.launch {
+            val targetEp = repository.getEpisodeById(episodeId)
+            val targetDomain = targetEp?.contentType ?: _queue.value.queueDomain
+            if (targetDomain != _queue.value.queueDomain) {
+                // Insert into the other domain's active queue without interrupting current playback!
+                val domainQueue = repository.ensureDefaultQueueForDomain(targetDomain)
+                repository.addEpisodesToMusicQueue(
+                    queueId = domainQueue.id,
+                    episodeIds = listOf(episodeId),
+                    insertNextAfterEpisodeId = domainQueue.currentEpisodeId,
+                )
+                return@launch
+            }
+            val snapshot = _queue.value
+            if (snapshot.activeEpisodeIds.isEmpty()) {
+                playEpisode(episodeId)
+                return@launch
+            }
+            if (snapshot.currentEpisodeId == episodeId) return@launch
+            if (episodeId !in snapshot.activeEpisodeIds && snapshot.activeEpisodeIds.size >= MaxPlaybackQueueSize) return@launch
+            val filtered = snapshot.activeEpisodeIds.filterNot { it == episodeId }.toMutableList()
+            val currentId = snapshot.currentEpisodeId
+            val insertIndex = (filtered.indexOf(currentId) + 1).coerceIn(0, filtered.size)
+            filtered.add(insertIndex, episodeId)
+            originalQueueIds = originalQueueIds.filterNot { it == episodeId } + episodeId
+            val newCurrentIndex = filtered.indexOf(currentId).coerceAtLeast(0)
+            _queue.value = snapshot.copy(activeEpisodeIds = filtered, currentIndex = newCurrentIndex)
+            persistActiveQueueSnapshot()
+            preloadNextGaplessItemIfNeeded()
         }
-        if (snapshot.currentEpisodeId == episodeId) return
-        if (episodeId !in snapshot.activeEpisodeIds && snapshot.activeEpisodeIds.size >= MaxPlaybackQueueSize) return
-        val filtered = snapshot.activeEpisodeIds.filterNot { it == episodeId }.toMutableList()
-        val currentId = snapshot.currentEpisodeId
-        val insertIndex = (filtered.indexOf(currentId) + 1).coerceIn(0, filtered.size)
-        filtered.add(insertIndex, episodeId)
-        originalQueueIds = originalQueueIds.filterNot { it == episodeId } + episodeId
-        val newCurrentIndex = filtered.indexOf(currentId).coerceAtLeast(0)
-        _queue.value = snapshot.copy(activeEpisodeIds = filtered, currentIndex = newCurrentIndex)
-        persistActiveQueueSnapshot()
-        preloadNextGaplessItemIfNeeded()
     }
 
     fun addToQueue(episodeIds: List<String>) {
         if (episodeIds.isEmpty()) return
-        val snapshot = _queue.value
-        if (snapshot.activeEpisodeIds.isEmpty()) {
-            playEpisodes(episodeIds)
-            return
+        scope.launch {
+            val firstEp = repository.getEpisodeById(episodeIds.first())
+            val targetDomain = firstEp?.contentType ?: _queue.value.queueDomain
+            if (targetDomain != _queue.value.queueDomain && _queue.value.activeEpisodeIds.isNotEmpty()) {
+                // Append to the other domain's queue without overwriting the currently active queue!
+                val domainQueue = repository.ensureDefaultQueueForDomain(targetDomain)
+                repository.addEpisodesToMusicQueue(domainQueue.id, episodeIds)
+                return@launch
+            }
+            val snapshot = _queue.value
+            if (snapshot.activeEpisodeIds.isEmpty()) {
+                playEpisodes(episodeIds)
+                return@launch
+            }
+            val remainingSlots = (MaxPlaybackQueueSize - snapshot.activeEpisodeIds.size).coerceAtLeast(0)
+            if (remainingSlots <= 0) return@launch
+            val existingSet = snapshot.activeEpisodeIds.toHashSet()
+            val toAppend = episodeIds.asSequence().filter { it !in existingSet }.distinct().take(remainingSlots).toList()
+            if (toAppend.isEmpty()) return@launch
+            originalQueueIds = (originalQueueIds + toAppend).distinct().take(MaxPlaybackQueueSize)
+            _queue.value = snapshot.copy(activeEpisodeIds = snapshot.activeEpisodeIds + toAppend)
+            persistActiveQueueSnapshot()
+            preloadNextGaplessItemIfNeeded()
         }
-        val remainingSlots = (MaxPlaybackQueueSize - snapshot.activeEpisodeIds.size).coerceAtLeast(0)
-        if (remainingSlots <= 0) return
-        val existingSet = snapshot.activeEpisodeIds.toHashSet()
-        val toAppend = episodeIds.asSequence().filter { it !in existingSet }.distinct().take(remainingSlots).toList()
-        if (toAppend.isEmpty()) return
-        originalQueueIds = (originalQueueIds + toAppend).distinct().take(MaxPlaybackQueueSize)
-        _queue.value = snapshot.copy(activeEpisodeIds = snapshot.activeEpisodeIds + toAppend)
-        persistActiveQueueSnapshot()
-        preloadNextGaplessItemIfNeeded()
     }
 
     fun removeFromQueue(episodeId: String) {
@@ -843,11 +1052,16 @@ class PodcastPlaybackController(
         preloadNextGaplessItemIfNeeded()
     }
 
-    // --- Multiple Persistent Queues (single shared ExoPlayer) ---
+    // --- Multiple Persistent Queues (Music Queue & Podcast Queue sharing single ExoPlayer) ---
 
-    fun createMusicQueue(name: String, initialEpisodeIds: List<String> = emptyList(), activate: Boolean = false) {
+    fun createMusicQueue(
+        name: String,
+        initialEpisodeIds: List<String> = emptyList(),
+        activate: Boolean = false,
+        domain: MediaContentType = _queue.value.queueDomain,
+    ) {
         scope.launch {
-            val newId = repository.createMusicQueue(name, initialEpisodeIds, activate = activate)
+            val newId = repository.createMusicQueue(name, initialEpisodeIds, activate = activate, domain = domain)
             if (activate) {
                 switchToQueueInternal(newId, autoPlay = initialEpisodeIds.isNotEmpty())
             }
@@ -866,9 +1080,10 @@ class PodcastPlaybackController(
     fun deleteMusicQueue(queueId: String) {
         scope.launch {
             val wasActive = _queue.value.activeQueueId == queueId
+            val currentDomain = _queue.value.queueDomain
             repository.deleteMusicQueue(queueId)
             if (wasActive) {
-                val active = repository.ensureDefaultMusicQueue()
+                val active = repository.ensureDefaultQueueForDomain(currentDomain)
                 switchToQueueInternal(active.id, autoPlay = false)
             }
         }
@@ -899,17 +1114,27 @@ class PodcastPlaybackController(
 
     private suspend fun switchToQueueInternal(queueId: String, autoPlay: Boolean) {
         val currentSnap = _queue.value
-        if (currentSnap.activeQueueId != queueId) {
+        val currentPos = effectiveCurrentPositionMs()
+        if (currentSnap.activeQueueId != queueId && currentSnap.activeQueueId.isNotBlank()) {
+            persistCurrentPosition(markPlayed = false, overridePositionMs = currentPos)
             repository.updateMusicQueuePlaybackState(
                 queueId = currentSnap.activeQueueId,
                 shuffle = currentSnap.shuffle,
                 repeatMode = currentSnap.repeatMode,
-                currentEpisodeId = currentSnap.currentEpisodeId,
-                currentPositionMs = mediaController?.currentPosition ?: 0L,
+                currentEpisodeId = currentSnap.currentEpisodeId ?: currentEpisode?.id,
+                currentPositionMs = currentPos,
+                playbackSpeed = _playbackSpeed.value,
             )
         }
         repository.setActiveMusicQueue(queueId)
         val target = repository.getMusicQueues().firstOrNull { it.id == queueId } ?: return
+        _activeQueueDomain.value = target.queueDomain
+        preferences.setActiveQueueDomain(target.queueDomain.key)
+        val targetSpeed = target.playbackSpeed.coerceIn(0.5f, 2.5f)
+        if (_playbackSpeed.value != targetSpeed) {
+            _playbackSpeed.value = targetSpeed
+            mediaController?.playbackParameters = PlaybackParameters(targetSpeed)
+        }
         originalQueueIds = target.episodeIds
         val targetEpisodeId = target.currentEpisodeId?.takeIf { it in target.episodeIds }
             ?: target.episodeIds.firstOrNull()
@@ -921,6 +1146,8 @@ class PodcastPlaybackController(
             currentIndex = targetIndex,
             shuffle = target.shuffle,
             repeatMode = target.repeatMode,
+            queueDomain = target.queueDomain,
+            playbackSpeed = targetSpeed,
         )
         if (targetEpisodeId != null) {
             if (currentEpisode?.id == targetEpisodeId && mediaController != null) {
@@ -938,11 +1165,12 @@ class PodcastPlaybackController(
 
     private fun persistActiveQueueSnapshot(immediate: Boolean = false) {
         val snap = _queue.value
-        val pos = mediaController?.currentPosition ?: 0L
+        val pos = effectiveCurrentPositionMs()
+        val speed = _playbackSpeed.value
         queuePersistJob?.cancel()
         queuePersistJob = scope.launch {
             if (!immediate) delay(300L)
-            repository.ensureDefaultMusicQueue()
+            repository.ensureDefaultQueueForDomain(snap.queueDomain)
             repository.replaceMusicQueueItems(snap.activeQueueId, snap.activeEpisodeIds)
             repository.updateMusicQueuePlaybackState(
                 queueId = snap.activeQueueId,
@@ -950,7 +1178,9 @@ class PodcastPlaybackController(
                 repeatMode = snap.repeatMode,
                 currentEpisodeId = snap.currentEpisodeId,
                 currentPositionMs = pos,
+                playbackSpeed = speed,
             )
+            preferences.setActiveQueueDomain(snap.queueDomain.key)
         }
     }
 
@@ -1103,14 +1333,227 @@ class PodcastPlaybackController(
     fun setPlaybackSpeed(speed: Float) {
         val clamped = speed.coerceIn(0.5f, 2.5f)
         _playbackSpeed.value = clamped
+        _queue.value = _queue.value.copy(playbackSpeed = clamped)
         mediaController?.playbackParameters = PlaybackParameters(clamped)
         onSpeedChanged?.invoke(clamped, mediaController?.currentPosition ?: 0L)
-        scope.launch { preferences.setDefaultPlaybackSpeed(clamped) }
+        val domain = _queue.value.queueDomain
+        scope.launch {
+            preferences.setDefaultPlaybackSpeed(clamped)
+            if (domain == MediaContentType.Podcast) {
+                preferences.setPodcastPlaybackSpeed(clamped)
+            } else {
+                preferences.setMusicPlaybackSpeed(clamped)
+            }
+            persistActiveQueueSnapshot()
+        }
         publishState()
     }
 
     fun setSleepTimer(preset: SleepTimerPreset) {
         configureSleepTimer(SleepTimerRequest(preset = preset, fadeOutSeconds = sleepFadeOutSec))
+    }
+
+    // --- Authoritative A–B Repeat Engine (Section 6) ---
+
+    fun setAbRepeatPointA(explicitPositionMs: Long? = null) {
+        val currentId = currentItem?.episodeId ?: currentEpisode?.id ?: return
+        val duration = mediaController?.duration?.takeIf { it > 0L } ?: currentItem?.durationMs ?: 0L
+        val rawPos = (explicitPositionMs ?: effectiveCurrentPositionMs()).coerceAtLeast(0L)
+        val clampedA = if (duration > MinAbRepeatDurationMs) {
+            rawPos.coerceIn(0L, duration - MinAbRepeatDurationMs)
+        } else {
+            rawPos
+        }
+        val prev = _abRepeatState.value
+        val existingB = prev.pointBMs?.takeIf { prev.episodeId == currentId && it >= clampedA + MinAbRepeatDurationMs }
+        abLoopDelayJob?.cancel()
+        _abRepeatState.value = AbRepeatState(
+            isEnabled = existingB != null,
+            episodeId = currentId,
+            pointAMs = clampedA,
+            pointBMs = existingB,
+            repeatCountTarget = if (prev.episodeId == currentId) prev.repeatCountTarget else 0,
+            completedRepetitions = 0,
+            loopDelayMs = if (prev.episodeId == currentId) prev.loopDelayMs else 0L,
+            isInLoopDelay = false,
+            label = if (existingB != null) {
+                "Loop ${formatMillisecondTimestamp(clampedA)} – ${formatMillisecondTimestamp(existingB)}"
+            } else {
+                "A: ${formatMillisecondTimestamp(clampedA)}"
+            },
+        )
+        if (mediaController?.isPlaying == true) {
+            stopTicker()
+            updateTicker()
+        }
+    }
+
+    fun setAbRepeatPointB(explicitPositionMs: Long? = null) {
+        val currentId = currentItem?.episodeId ?: currentEpisode?.id ?: return
+        val duration = mediaController?.duration?.takeIf { it > 0L } ?: currentItem?.durationMs ?: 0L
+        val rawPos = (explicitPositionMs ?: effectiveCurrentPositionMs()).coerceAtLeast(0L)
+        val prev = _abRepeatState.value
+        val baseA = prev.pointAMs?.takeIf { prev.episodeId == currentId } ?: 0L
+        val (resolvedA, resolvedB) = if (rawPos >= baseA + MinAbRepeatDurationMs) {
+            baseA to (if (duration > 0L) rawPos.coerceAtMost(duration) else rawPos)
+        } else if (rawPos + MinAbRepeatDurationMs <= baseA) {
+            // User marked B earlier than A -> swap A and B cleanly
+            rawPos to baseA
+        } else {
+            val end = if (duration > 0L) {
+                (baseA + MinAbRepeatDurationMs).coerceAtMost(duration)
+            } else {
+                baseA + MinAbRepeatDurationMs
+            }
+            val start = (end - MinAbRepeatDurationMs).coerceAtLeast(0L)
+            start to end
+        }
+        if (resolvedB < resolvedA + MinAbRepeatDurationMs) return
+        abLoopDelayJob?.cancel()
+        _abRepeatState.value = AbRepeatState(
+            isEnabled = true,
+            episodeId = currentId,
+            pointAMs = resolvedA,
+            pointBMs = resolvedB,
+            repeatCountTarget = if (prev.episodeId == currentId) prev.repeatCountTarget else 0,
+            completedRepetitions = 0,
+            loopDelayMs = if (prev.episodeId == currentId) prev.loopDelayMs else 0L,
+            isInLoopDelay = false,
+            label = "Loop ${formatMillisecondTimestamp(resolvedA)} – ${formatMillisecondTimestamp(resolvedB)}",
+        )
+        if (mediaController?.isPlaying == true) {
+            stopTicker()
+            updateTicker()
+        }
+    }
+
+    fun configureAbRepeat(
+        startMs: Long,
+        endMs: Long,
+        label: String = "",
+        repeatCountTarget: Int = 0,
+        loopDelayMs: Long = 0L,
+        speed: Float? = null,
+        seekToStart: Boolean = true,
+    ) {
+        val currentId = currentItem?.episodeId ?: currentEpisode?.id ?: return
+        val duration = mediaController?.duration?.takeIf { it > 0L } ?: currentItem?.durationMs ?: 0L
+        val safeA = startMs.coerceAtLeast(0L)
+        val rawB = maxOf(safeA + MinAbRepeatDurationMs, endMs)
+        val safeB = if (duration > MinAbRepeatDurationMs) rawB.coerceAtMost(duration) else rawB
+        val finalA = if (safeB >= safeA + MinAbRepeatDurationMs) safeA else (safeB - MinAbRepeatDurationMs).coerceAtLeast(0L)
+        if (safeB < finalA + MinAbRepeatDurationMs) return
+
+        abLoopDelayJob?.cancel()
+        _abRepeatState.value = AbRepeatState(
+            isEnabled = true,
+            episodeId = currentId,
+            pointAMs = finalA,
+            pointBMs = safeB,
+            repeatCountTarget = repeatCountTarget.coerceAtLeast(0),
+            completedRepetitions = 0,
+            loopDelayMs = loopDelayMs.coerceIn(0L, 30_000L),
+            isInLoopDelay = false,
+            label = label.ifBlank {
+                "Loop ${formatMillisecondTimestamp(finalA)} – ${formatMillisecondTimestamp(safeB)}"
+            },
+        )
+        if (speed != null && speed in 0.5f..2.5f && speed != _playbackSpeed.value) {
+            setPlaybackSpeed(speed)
+        }
+        if (seekToStart) {
+            seekTo(finalA)
+        }
+        if (mediaController?.isPlaying == true) {
+            stopTicker()
+            updateTicker()
+        }
+    }
+
+    fun updateAbRepeatConfig(
+        repeatCountTarget: Int? = null,
+        loopDelayMs: Long? = null,
+        enabled: Boolean? = null,
+    ) {
+        val prev = _abRepeatState.value
+        val nextEnabled = enabled ?: prev.isEnabled
+        if (!nextEnabled) {
+            abLoopDelayJob?.cancel()
+        }
+        _abRepeatState.value = prev.copy(
+            isEnabled = nextEnabled && prev.pointAMs != null && prev.pointBMs != null,
+            repeatCountTarget = (repeatCountTarget ?: prev.repeatCountTarget).coerceAtLeast(0),
+            loopDelayMs = (loopDelayMs ?: prev.loopDelayMs).coerceIn(0L, 30_000L),
+            completedRepetitions = if (enabled == true && !prev.isEnabled) 0 else prev.completedRepetitions,
+            isInLoopDelay = if (!nextEnabled) false else prev.isInLoopDelay,
+        )
+        if (mediaController?.isPlaying == true) {
+            stopTicker()
+            updateTicker()
+        }
+    }
+
+    fun clearAbRepeat() {
+        abLoopDelayJob?.cancel()
+        abLoopDelayJob = null
+        if (_abRepeatState.value != AbRepeatState()) {
+            _abRepeatState.value = AbRepeatState()
+        }
+    }
+
+    private fun checkAndHandleAbRepeatBoundary(currentPositionMs: Long): Boolean {
+        val ab = _abRepeatState.value
+        val currentId = currentItem?.episodeId
+        if (!ab.isActiveLoop || ab.isInLoopDelay || currentId == null || ab.episodeId != currentId) {
+            return false
+        }
+        val pointA = ab.pointAMs ?: return false
+        val pointB = ab.pointBMs ?: return false
+        if (currentPositionMs < pointB) return false
+
+        val nowElapsed = SystemClock.elapsedRealtime()
+        if (nowElapsed - lastAbLoopTriggerElapsedMs < 220L) return true
+        lastAbLoopTriggerElapsedMs = nowElapsed
+
+        val nextCompleted = ab.completedRepetitions + 1
+        if (ab.repeatCountTarget in 1..nextCompleted) {
+            // Finite loop target reached -> disable A–B repeat and allow normal playback to continue
+            _abRepeatState.value = ab.copy(
+                isEnabled = false,
+                completedRepetitions = nextCompleted,
+                isInLoopDelay = false,
+            )
+            return false
+        }
+
+        val delayMs = ab.loopDelayMs
+        if (delayMs > 0L) {
+            _abRepeatState.value = ab.copy(
+                completedRepetitions = nextCompleted,
+                isInLoopDelay = true,
+            )
+            mediaController?.pause()
+            abLoopDelayJob?.cancel()
+            abLoopDelayJob = scope.launch {
+                delay(delayMs)
+                val latestAb = _abRepeatState.value
+                if (latestAb.isEnabled && latestAb.episodeId == currentId && !pauseRequested) {
+                    _abRepeatState.value = latestAb.copy(isInLoopDelay = false)
+                    seekTo(pointA)
+                    mediaController?.play()
+                }
+            }
+        } else {
+            _abRepeatState.value = ab.copy(
+                completedRepetitions = nextCompleted,
+                isInLoopDelay = false,
+            )
+            seekTo(pointA)
+            if (mediaController?.isPlaying != true && !pauseRequested) {
+                mediaController?.play()
+            }
+        }
+        return true
     }
 
     fun configureSleepTimer(request: SleepTimerRequest) {
@@ -1216,6 +1659,9 @@ class PodcastPlaybackController(
             youtubeUrl = episode.youtubeUrl,
             linkedAudioUri = episode.linkedAudioUri,
         )
+        if (_abRepeatState.value.episodeId != null && _abRepeatState.value.episodeId != episode.id) {
+            clearAbRepeat()
+        }
         currentEpisode = episode
         currentItem = item
         sessionAccumulatedSeconds = 0.0
@@ -1224,7 +1670,14 @@ class PodcastPlaybackController(
         seekGuardUntilElapsedMs = 0L
         seekRebufferSuppressUntilElapsedMs = 0L
         _playbackPositionMs.value = startPositionMs.coerceAtLeast(0L)
-        scope.launch { preferences.setLastEpisodeId(episode.id) }
+        scope.launch {
+            preferences.setLastEpisodeId(episode.id)
+            if (episode.isPodcastContent) {
+                preferences.setLastPodcastEpisodeId(episode.id)
+            } else {
+                preferences.setLastMusicEpisodeId(episode.id)
+            }
+        }
         // Load transcripts/embedded lyrics asynchronously so Room/TagLib I/O NEVER blocks audio playback start
         transcriptLoadJob?.cancel()
         transcriptLoadJob = scope.launch {
@@ -1534,7 +1987,7 @@ class PodcastPlaybackController(
         val audioFile = File(filePath)
         val parent = audioFile.parentFile ?: return null
         val baseName = audioFile.nameWithoutExtension
-        val candidate = listOf("lrc", "srt", "vtt")
+        val candidate = listOf("elrc", "lrc", "ttml", "dfxp", "srt", "vtt")
             .asSequence()
             .flatMap { ext -> sequenceOf(File(parent, "$baseName.$ext"), File(parent, "$baseName.${ext.uppercase()}")) }
             .firstOrNull { it.exists() && it.isFile && it.canRead() }
@@ -1562,8 +2015,14 @@ class PodcastPlaybackController(
         val audioDisplayName = episode.audioAsset.ifBlank { docId.substringAfterLast('/') }
         val baseName = audioDisplayName.substringBeforeLast('.')
         if (baseName.isBlank()) return@runCatching null
-        val targetNames = listOf("$baseName.lrc", "$baseName.srt", "$baseName.vtt")
-            .map { it.lowercase() }
+        val targetNames = listOf(
+            "$baseName.elrc",
+            "$baseName.lrc",
+            "$baseName.ttml",
+            "$baseName.dfxp",
+            "$baseName.srt",
+            "$baseName.vtt",
+        ).map { it.lowercase() }
         val childrenUri = DocumentsContract.buildChildDocumentsUriUsingTree(docUri, parentDocId)
         var bestMatch: Pair<Int, Pair<String, String>>? = null // priority to (childDocId, displayName)
         context.contentResolver.query(
@@ -1721,6 +2180,10 @@ class PodcastPlaybackController(
     }
 
     private fun onEpisodeCompleted() {
+        val duration = mediaController?.duration?.takeIf { it > 0L } ?: currentItem?.durationMs ?: Long.MAX_VALUE
+        if (checkAndHandleAbRepeatBoundary(duration)) {
+            return
+        }
         flushListeningSession(completed = true, skipped = false)
         persistCurrentPosition(markPlayed = true, overridePositionMs = 0L)
         captionNotificationController.dismiss()
@@ -1907,6 +2370,12 @@ class PodcastPlaybackController(
                         (currentItem?.sourceType != MediaSourceType.RssPodcast && showLockScreenLyrics) ||
                             (currentItem?.sourceType == MediaSourceType.RssPodcast && (showLockScreenCaptions || showTranscriptNotification))
                         )
+                    val ab = _abRepeatState.value
+                    val activeAbEndMs = if (ab.isActiveLoop && !ab.isInLoopDelay && ab.episodeId == currentItem?.episodeId) {
+                        ab.pointBMs
+                    } else {
+                        null
+                    }
                     val baseDelayMs = computeBackgroundTickerDelayMs(
                         hasUiCollectors = hasUiCollectors,
                         isScreenInteractive = isScreenInteractive,
@@ -1914,6 +2383,7 @@ class PodcastPlaybackController(
                         currentPositionMs = _playbackPositionMs.value,
                         nextCueStartMs = snapshot.nextCueStartMs,
                         playbackSpeed = _playbackSpeed.value,
+                        abRepeatEndMs = activeAbEndMs,
                     )
                     delay(baseDelayMs)
                     val now = System.currentTimeMillis()
@@ -1929,6 +2399,9 @@ class PodcastPlaybackController(
                             durationMs = duration,
                             clearGuardOnMatch = true,
                         )
+                        if (checkAndHandleAbRepeatBoundary(position)) {
+                            continue
+                        }
                         // Emit ONLY to isolated playbackPositionMs flow (zero root Compose recomposition!)
                         _playbackPositionMs.value = position
                         captionSyncEngine.onPositionChanged(position)
@@ -2033,11 +2506,19 @@ class PodcastPlaybackController(
         isYouTubeStream: Boolean = false,
         artworkData: ByteArray? = null,
     ): MediaItem {
+        val snapshot = _queue.value
+        val isSequentialSameAlbum = !episode.isPodcastContent &&
+            !snapshot.shuffle &&
+            snapshot.activeEpisodeIds.size > 1 &&
+            episode.podcastId.isNotBlank()
         val extras = Bundle().apply {
             if (isYouTubeStream) putBoolean(PodcastPlaybackService.ExtraYouTubeStream, true)
             mimeType?.let { putString(PodcastPlaybackService.ExtraStreamMimeType, it) }
             formatHint?.let { putString(PodcastPlaybackService.ExtraFormatHint, it) }
             putString(PodcastPlaybackService.ExtraFileName, episode.audioAsset)
+            putBoolean(PodcastPlaybackService.ExtraIsPodcastContent, episode.isPodcastContent)
+            putBoolean(PodcastPlaybackService.ExtraIsSequentialAlbum, isSequentialSameAlbum)
+            putBoolean(PodcastPlaybackService.ExtraIsShuffleActive, snapshot.shuffle)
         }
         val artworkUri = episode.artworkAsset?.let { path ->
             when {
@@ -2215,6 +2696,11 @@ class PodcastPlaybackController(
             sessionAccumulatedSeconds = 0.0
             lastTickTimestampMs = System.currentTimeMillis()
             preferences.setLastEpisodeId(episode.id)
+            if (episode.isPodcastContent) {
+                preferences.setLastPodcastEpisodeId(episode.id)
+            } else {
+                preferences.setLastMusicEpisodeId(episode.id)
+            }
             val currentPos = activeController?.currentPosition ?: 0L
             publishState()
             syncLyricsAndCaptionNotifications()
@@ -2313,20 +2799,27 @@ internal fun computeBackgroundTickerDelayMs(
     currentPositionMs: Long,
     nextCueStartMs: Long?,
     playbackSpeed: Float,
+    abRepeatEndMs: Long? = null,
 ): Long {
     val speed = playbackSpeed.coerceIn(0.5f, 2.5f)
+    val abRemainingWallMs = if (abRepeatEndMs != null) {
+        val remTrackMs = (abRepeatEndMs - currentPositionMs).coerceAtLeast(0L)
+        (remTrackMs / speed).toLong().coerceIn(25L, 5_000L)
+    } else {
+        Long.MAX_VALUE
+    }
     if (hasUiCollectors) {
-        return (180f / speed).toLong().coerceIn(70L, 180L)
+        return minOf((180f / speed).toLong().coerceIn(70L, 180L), abRemainingWallMs)
     }
     if (!isScreenInteractive || !lockScreenLyricsActive) {
-        return 15_000L
+        return minOf(15_000L, abRemainingWallMs)
     }
     if (nextCueStartMs == null) {
-        return 5_000L
+        return minOf(5_000L, abRemainingWallMs)
     }
     val remainingTrackMs = (nextCueStartMs - currentPositionMs).coerceAtLeast(0L)
     val wallMs = (remainingTrackMs / speed).toLong()
-    return wallMs.coerceIn(180L, 5_000L)
+    return minOf(wallMs.coerceIn(180L, 5_000L), abRemainingWallMs)
 }
 
 /**

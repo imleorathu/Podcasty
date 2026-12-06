@@ -45,6 +45,7 @@ data class SelectionOption<T>(
 @Composable
 fun <T> Selection(
     @StringRes labelRes: Int? = null,
+    labelText: String? = null,
     options: List<SelectionOption<T>>,
     selectedValue: T,
     onValueSelected: (T) -> Unit,
@@ -63,13 +64,14 @@ fun <T> Selection(
         hazeState = hazeState,
         shape = RoundedCornerShape(28.dp),
         anchor = {
-            if (labelRes == null) {
+            if (labelRes == null && labelText == null) {
                 SelectionValue(selectedOption) { expanded = true }
             } else {
                 ActionList(
                     items = listOf(
                         ActionListItem(
-                            labelRes = labelRes,
+                            labelRes = labelRes ?: 0,
+                            labelText = labelText,
                             trailingContent = {
                                 SelectionValue(selectedOption) { expanded = true }
                             },

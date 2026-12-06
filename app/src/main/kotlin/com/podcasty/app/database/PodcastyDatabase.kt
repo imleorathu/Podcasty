@@ -31,8 +31,17 @@ import androidx.sqlite.db.SupportSQLiteDatabase
         MusicQueueItemEntity::class,
         ScanSessionEntity::class,
         EqualizerPresetEntity::class,
+        MediaBookmarkEntity::class,
+        TimestampedNoteEntity::class,
+        TranscriptQuoteEntity::class,
+        RepeatRangeEntity::class,
+        HighlightCollectionEntity::class,
+        HighlightCollectionItemEntity::class,
+        AudioLoudnessEntity::class,
+        VoiceEnhancementProfileEntity::class,
+        TranscriptSearchSegmentEntity::class,
     ],
-    version = 9,
+    version = 11,
     exportSchema = false,
 )
 abstract class PodcastyDatabase : RoomDatabase() {
@@ -364,6 +373,309 @@ abstract class PodcastyDatabase : RoomDatabase() {
             }
         }
 
+        val MIGRATION_9_10: Migration = object : Migration(9, 10) {
+            override fun migrate(db: SupportSQLiteDatabase) {
+                db.execSQL(
+                    """
+                    CREATE TABLE IF NOT EXISTS `media_bookmarks` (
+                        `id` TEXT NOT NULL,
+                        `episodeId` TEXT NOT NULL,
+                        `mediaSignature` TEXT NOT NULL,
+                        `positionMs` INTEGER NOT NULL,
+                        `endPositionMs` INTEGER,
+                        `title` TEXT NOT NULL,
+                        `description` TEXT NOT NULL,
+                        `tagsCsv` TEXT NOT NULL,
+                        `colorHex` TEXT NOT NULL,
+                        `episodeTitle` TEXT NOT NULL,
+                        `podcastTitle` TEXT NOT NULL,
+                        `hostName` TEXT NOT NULL,
+                        `artworkAsset` TEXT,
+                        `sourceUrl` TEXT,
+                        `createdAt` INTEGER NOT NULL,
+                        `updatedAt` INTEGER NOT NULL,
+                        PRIMARY KEY(`id`)
+                    )
+                    """.trimIndent(),
+                )
+                db.execSQL("CREATE INDEX IF NOT EXISTS `index_media_bookmarks_episodeId_positionMs` ON `media_bookmarks` (`episodeId`, `positionMs`)")
+                db.execSQL("CREATE INDEX IF NOT EXISTS `index_media_bookmarks_mediaSignature` ON `media_bookmarks` (`mediaSignature`)")
+                db.execSQL("CREATE INDEX IF NOT EXISTS `index_media_bookmarks_createdAt` ON `media_bookmarks` (`createdAt`)")
+
+                // Migrate any legacy rows from `bookmarks` table non-destructively
+                db.execSQL(
+                    """
+                    INSERT OR IGNORE INTO `media_bookmarks` (
+                        `id`, `episodeId`, `mediaSignature`, `positionMs`, `endPositionMs`,
+                        `title`, `description`, `tagsCsv`, `colorHex`,
+                        `episodeTitle`, `podcastTitle`, `hostName`, `artworkAsset`, `sourceUrl`,
+                        `createdAt`, `updatedAt`
+                    )
+                    SELECT
+                        'bm_legacy_' || b.id,
+                        b.episodeId,
+                        COALESCE(e.normalizedTitle || '|' || e.normalizedArtist || '|' || e.durationMs, b.episodeId),
+                        b.positionMs,
+                        NULL,
+                        b.label,
+                        '',
+                        '',
+                        '#E11D48',
+                        COALESCE(e.title, ''),
+                        COALESCE(e.podcastTitle, ''),
+                        COALESCE(e.hostName, ''),
+                        e.artworkAsset,
+                        COALESCE(e.youtubeUrl, e.sourceUri),
+                        b.createdAt,
+                        b.createdAt
+                    FROM `bookmarks` b
+                    LEFT JOIN `episodes` e ON e.id = b.episodeId
+                    """.trimIndent(),
+                )
+
+                db.execSQL(
+                    """
+                    CREATE TABLE IF NOT EXISTS `timestamped_notes` (
+                        `id` TEXT NOT NULL,
+                        `episodeId` TEXT NOT NULL,
+                        `mediaSignature` TEXT NOT NULL,
+                        `startPositionMs` INTEGER NOT NULL,
+                        `endPositionMs` INTEGER,
+                        `title` TEXT NOT NULL,
+                        `content` TEXT NOT NULL,
+                        `tagsCsv` TEXT NOT NULL,
+                        `category` TEXT NOT NULL,
+                        `colorHex` TEXT NOT NULL,
+                        `isPinned` INTEGER NOT NULL,
+                        `isDraft` INTEGER NOT NULL,
+                        `episodeTitle` TEXT NOT NULL,
+                        `podcastTitle` TEXT NOT NULL,
+                        `hostName` TEXT NOT NULL,
+                        `artworkAsset` TEXT,
+                        `sourceUrl` TEXT,
+                        `createdAt` INTEGER NOT NULL,
+                        `updatedAt` INTEGER NOT NULL,
+                        PRIMARY KEY(`id`)
+                    )
+                    """.trimIndent(),
+                )
+                db.execSQL("CREATE INDEX IF NOT EXISTS `index_timestamped_notes_episodeId_startPositionMs` ON `timestamped_notes` (`episodeId`, `startPositionMs`)")
+                db.execSQL("CREATE INDEX IF NOT EXISTS `index_timestamped_notes_mediaSignature` ON `timestamped_notes` (`mediaSignature`)")
+                db.execSQL("CREATE INDEX IF NOT EXISTS `index_timestamped_notes_isPinned_updatedAt` ON `timestamped_notes` (`isPinned`, `updatedAt`)")
+                db.execSQL("CREATE INDEX IF NOT EXISTS `index_timestamped_notes_isDraft_episodeId` ON `timestamped_notes` (`isDraft`, `episodeId`)")
+
+                db.execSQL(
+                    """
+                    CREATE TABLE IF NOT EXISTS `transcript_quotes` (
+                        `id` TEXT NOT NULL,
+                        `episodeId` TEXT NOT NULL,
+                        `mediaSignature` TEXT NOT NULL,
+                        `startPositionMs` INTEGER NOT NULL,
+                        `endPositionMs` INTEGER NOT NULL,
+                        `quoteText` TEXT NOT NULL,
+                        `speaker` TEXT,
+                        `language` TEXT NOT NULL,
+                        `personalNote` TEXT NOT NULL,
+                        `tagsCsv` TEXT NOT NULL,
+                        `colorHex` TEXT NOT NULL,
+                        `episodeTitle` TEXT NOT NULL,
+                        `podcastTitle` TEXT NOT NULL,
+                        `hostName` TEXT NOT NULL,
+                        `artworkAsset` TEXT,
+                        `sourceUrl` TEXT,
+                        `createdAt` INTEGER NOT NULL,
+                        `updatedAt` INTEGER NOT NULL,
+                        PRIMARY KEY(`id`)
+                    )
+                    """.trimIndent(),
+                )
+                db.execSQL("CREATE INDEX IF NOT EXISTS `index_transcript_quotes_episodeId_startPositionMs` ON `transcript_quotes` (`episodeId`, `startPositionMs`)")
+                db.execSQL("CREATE INDEX IF NOT EXISTS `index_transcript_quotes_mediaSignature` ON `transcript_quotes` (`mediaSignature`)")
+                db.execSQL("CREATE INDEX IF NOT EXISTS `index_transcript_quotes_createdAt` ON `transcript_quotes` (`createdAt`)")
+
+                db.execSQL(
+                    """
+                    CREATE TABLE IF NOT EXISTS `repeat_ranges` (
+                        `id` TEXT NOT NULL,
+                        `episodeId` TEXT NOT NULL,
+                        `mediaSignature` TEXT NOT NULL,
+                        `startPositionMs` INTEGER NOT NULL,
+                        `endPositionMs` INTEGER NOT NULL,
+                        `label` TEXT NOT NULL,
+                        `repeatCountTarget` INTEGER NOT NULL,
+                        `loopDelayMs` INTEGER NOT NULL,
+                        `playbackSpeed` REAL NOT NULL,
+                        `episodeTitle` TEXT NOT NULL,
+                        `podcastTitle` TEXT NOT NULL,
+                        `hostName` TEXT NOT NULL,
+                        `artworkAsset` TEXT,
+                        `sourceUrl` TEXT,
+                        `createdAt` INTEGER NOT NULL,
+                        `updatedAt` INTEGER NOT NULL,
+                        PRIMARY KEY(`id`)
+                    )
+                    """.trimIndent(),
+                )
+                db.execSQL("CREATE INDEX IF NOT EXISTS `index_repeat_ranges_episodeId_startPositionMs` ON `repeat_ranges` (`episodeId`, `startPositionMs`)")
+                db.execSQL("CREATE INDEX IF NOT EXISTS `index_repeat_ranges_mediaSignature` ON `repeat_ranges` (`mediaSignature`)")
+                db.execSQL("CREATE INDEX IF NOT EXISTS `index_repeat_ranges_updatedAt` ON `repeat_ranges` (`updatedAt`)")
+
+                db.execSQL(
+                    """
+                    CREATE TABLE IF NOT EXISTS `highlight_collections` (
+                        `id` TEXT NOT NULL,
+                        `name` TEXT NOT NULL,
+                        `description` TEXT NOT NULL,
+                        `iconName` TEXT NOT NULL,
+                        `colorHex` TEXT NOT NULL,
+                        `isPinned` INTEGER NOT NULL,
+                        `isFavorite` INTEGER NOT NULL,
+                        `isDefaultSeed` INTEGER NOT NULL,
+                        `createdAt` INTEGER NOT NULL,
+                        `updatedAt` INTEGER NOT NULL,
+                        PRIMARY KEY(`id`)
+                    )
+                    """.trimIndent(),
+                )
+                db.execSQL("CREATE INDEX IF NOT EXISTS `index_highlight_collections_isPinned_isFavorite_updatedAt` ON `highlight_collections` (`isPinned`, `isFavorite`, `updatedAt`)")
+
+                db.execSQL(
+                    """
+                    CREATE TABLE IF NOT EXISTS `highlight_collection_items` (
+                        `collectionId` TEXT NOT NULL,
+                        `itemType` TEXT NOT NULL,
+                        `itemId` TEXT NOT NULL,
+                        `position` INTEGER NOT NULL,
+                        `addedAt` INTEGER NOT NULL,
+                        PRIMARY KEY(`collectionId`, `itemType`, `itemId`)
+                    )
+                    """.trimIndent(),
+                )
+                db.execSQL("CREATE INDEX IF NOT EXISTS `index_highlight_collection_items_collectionId_position` ON `highlight_collection_items` (`collectionId`, `position`)")
+                db.execSQL("CREATE INDEX IF NOT EXISTS `index_highlight_collection_items_itemType_itemId` ON `highlight_collection_items` (`itemType`, `itemId`)")
+
+                val now = System.currentTimeMillis()
+                val defaultCollections = listOf(
+                    Triple("hcol_favorites", "Favorites", "Starred moments, top bookmarks, and key audio highlights" to "#E11D48"),
+                    Triple("hcol_important_quotes", "Important Quotes", "Memorable transcript quotes and spoken insights" to "#E879F9"),
+                    Triple("hcol_learning_notes", "Learning Notes", "Detailed timestamped study notes and takeaways" to "#F59E0B"),
+                    Triple("hcol_language_practice", "Language Practice", "Pronunciation drills, vocabulary, and A–B repeat loops" to "#38BDF8"),
+                    Triple("hcol_educational_podcasts", "Educational Podcasts", "Lectures, interviews, and deep-dive podcast segments" to "#4ADE80"),
+                    Triple("hcol_technology", "Technology", "Engineering, AI, science, and software insights" to "#818CF8"),
+                    Triple("hcol_personal_development", "Personal Development", "Habits, mindset, and productivity reflections" to "#FB923C"),
+                )
+                defaultCollections.forEachIndexed { idx, (id, name, descColor) ->
+                    val (desc, color) = descColor
+                    val pinned = if (idx < 2) 1 else 0
+                    db.execSQL(
+                        "INSERT OR IGNORE INTO `highlight_collections` (`id`, `name`, `description`, `iconName`, `colorHex`, `isPinned`, `isFavorite`, `isDefaultSeed`, `createdAt`, `updatedAt`) VALUES (?, ?, ?, 'star', ?, ?, ?, 1, ?, ?)",
+                        arrayOf<Any>(id, name, desc, color, pinned, pinned, now - idx * 1000L, now - idx * 1000L),
+                    )
+                }
+            }
+        }
+
+        val MIGRATION_10_11: Migration = object : Migration(10, 11) {
+            override fun migrate(db: SupportSQLiteDatabase) {
+                db.execSQL("ALTER TABLE `music_queues` ADD COLUMN `queueDomain` TEXT NOT NULL DEFAULT 'MUSIC'")
+                db.execSQL("ALTER TABLE `music_queues` ADD COLUMN `playbackSpeed` REAL NOT NULL DEFAULT 1.0")
+                val now = System.currentTimeMillis()
+                db.execSQL(
+                    """
+                    INSERT OR IGNORE INTO `music_queues`
+                    (`id`, `name`, `isActive`, `shuffle`, `repeatMode`, `currentEpisodeId`, `currentPositionMs`, `createdAt`, `updatedAt`, `queueDomain`, `playbackSpeed`)
+                    VALUES ('queue_podcast_main', 'Podcast Queue', 1, 0, 'Off', NULL, 0, ?, ?, 'PODCAST', 1.0)
+                    """.trimIndent(),
+                    arrayOf<Any>(now, now),
+                )
+
+                db.execSQL(
+                    """
+                    CREATE TABLE IF NOT EXISTS `audio_loudness_cache` (
+                        `episodeId` TEXT NOT NULL,
+                        `sourceUri` TEXT NOT NULL,
+                        `lastModifiedMs` INTEGER NOT NULL,
+                        `replayGainTrackDb` REAL,
+                        `replayGainAlbumDb` REAL,
+                        `replayGainTrackPeak` REAL,
+                        `replayGainAlbumPeak` REAL,
+                        `integratedLufs` REAL,
+                        `truePeakLinear` REAL,
+                        `analyzedAt` INTEGER NOT NULL,
+                        PRIMARY KEY(`episodeId`)
+                    )
+                    """.trimIndent(),
+                )
+                db.execSQL("CREATE INDEX IF NOT EXISTS `index_audio_loudness_cache_sourceUri` ON `audio_loudness_cache` (`sourceUri`)")
+                db.execSQL("CREATE INDEX IF NOT EXISTS `index_audio_loudness_cache_analyzedAt` ON `audio_loudness_cache` (`analyzedAt`)")
+
+                db.execSQL(
+                    """
+                    CREATE TABLE IF NOT EXISTS `voice_enhancement_profiles` (
+                        `id` TEXT NOT NULL,
+                        `name` TEXT NOT NULL,
+                        `rumbleCutoffHz` REAL NOT NULL,
+                        `mudCutDb` REAL NOT NULL,
+                        `clarityGainDb` REAL NOT NULL,
+                        `presenceGainDb` REAL NOT NULL,
+                        `airGainDb` REAL NOT NULL,
+                        `deEsserAmount` REAL NOT NULL,
+                        `compressionAmount` REAL NOT NULL,
+                        `makeupGainDb` REAL NOT NULL,
+                        `limiterCeilingDb` REAL NOT NULL,
+                        `createdAt` INTEGER NOT NULL,
+                        `updatedAt` INTEGER NOT NULL,
+                        PRIMARY KEY(`id`)
+                    )
+                    """.trimIndent(),
+                )
+                db.execSQL("CREATE INDEX IF NOT EXISTS `index_voice_enhancement_profiles_updatedAt` ON `voice_enhancement_profiles` (`updatedAt`)")
+
+                db.execSQL(
+                    """
+                    CREATE TABLE IF NOT EXISTS `transcript_search_segments` (
+                        `id` TEXT NOT NULL,
+                        `episodeId` TEXT NOT NULL,
+                        `episodeTitle` TEXT NOT NULL,
+                        `podcastId` TEXT NOT NULL,
+                        `podcastTitle` TEXT NOT NULL,
+                        `hostName` TEXT NOT NULL,
+                        `artworkAsset` TEXT,
+                        `cueIndex` INTEGER NOT NULL,
+                        `startMs` INTEGER NOT NULL,
+                        `endMs` INTEGER NOT NULL,
+                        `text` TEXT NOT NULL,
+                        `speaker` TEXT,
+                        `language` TEXT NOT NULL,
+                        `contentHash` TEXT NOT NULL,
+                        `indexedAt` INTEGER NOT NULL,
+                        PRIMARY KEY(`id`)
+                    )
+                    """.trimIndent(),
+                )
+                db.execSQL("CREATE INDEX IF NOT EXISTS `index_transcript_search_segments_episodeId_cueIndex` ON `transcript_search_segments` (`episodeId`, `cueIndex`)")
+                db.execSQL("CREATE INDEX IF NOT EXISTS `index_transcript_search_segments_episodeId_startMs` ON `transcript_search_segments` (`episodeId`, `startMs`)")
+                db.execSQL("CREATE INDEX IF NOT EXISTS `index_transcript_search_segments_contentHash` ON `transcript_search_segments` (`contentHash`)")
+
+                // SQLite FTS4 virtual table for fast word/phrase matching across long podcast transcripts
+                runCatching {
+                    db.execSQL(
+                        """
+                        CREATE VIRTUAL TABLE IF NOT EXISTS `transcript_search_fts`
+                        USING fts4(`segmentId`, `episodeId`, `text`, `speaker`, tokenize=unicode61)
+                        """.trimIndent(),
+                    )
+                }.onFailure {
+                    db.execSQL(
+                        """
+                        CREATE VIRTUAL TABLE IF NOT EXISTS `transcript_search_fts`
+                        USING fts4(`segmentId`, `episodeId`, `text`, `speaker`)
+                        """.trimIndent(),
+                    )
+                }
+            }
+        }
+
         @Volatile
         private var instance: PodcastyDatabase? = null
 
@@ -382,7 +694,33 @@ abstract class PodcastyDatabase : RoomDatabase() {
                     MIGRATION_6_7,
                     MIGRATION_7_8,
                     MIGRATION_8_9,
+                    MIGRATION_9_10,
+                    MIGRATION_10_11,
                 )
+                    .addCallback(
+                        object : Callback() {
+                            override fun onCreate(db: SupportSQLiteDatabase) {
+                                super.onCreate(db)
+                                runCatching {
+                                    db.execSQL(
+                                        """
+                                        CREATE VIRTUAL TABLE IF NOT EXISTS `transcript_search_fts`
+                                        USING fts4(`segmentId`, `episodeId`, `text`, `speaker`, tokenize=unicode61)
+                                        """.trimIndent(),
+                                    )
+                                }.onFailure {
+                                    runCatching {
+                                        db.execSQL(
+                                            """
+                                            CREATE VIRTUAL TABLE IF NOT EXISTS `transcript_search_fts`
+                                            USING fts4(`segmentId`, `episodeId`, `text`, `speaker`)
+                                            """.trimIndent(),
+                                        )
+                                    }
+                                }
+                            }
+                        },
+                    )
                     .build()
                     .also { instance = it }
             }

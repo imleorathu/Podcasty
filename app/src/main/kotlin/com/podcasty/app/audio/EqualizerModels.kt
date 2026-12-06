@@ -8,8 +8,49 @@ import kotlin.math.ln
 import kotlin.math.roundToInt
 
 /**
+ * Capability-aware audio processing modes (Phase 7).
+ */
+enum class AudioProcessingMode(
+    val id: String,
+    val displayName: String,
+    val description: String,
+) {
+    Standard(
+        id = "standard",
+        displayName = "Standard",
+        description = "Balanced playback with hardware/software decoding and active EQ/effects.",
+    ),
+    HighQuality(
+        id = "high_quality",
+        displayName = "High-Quality",
+        description = "32-bit float internal pipeline, 64-bit biquad DSP, and automatic headroom protection.",
+    ),
+    Dsp(
+        id = "dsp",
+        displayName = "DSP Mastering",
+        description = "Full 10-band parametric biquad cascade, AutoEQ headphone calibration, and transparent soft-knee limiter.",
+    ),
+    BatteryEfficient(
+        id = "battery_efficient",
+        displayName = "Battery-Efficient",
+        description = "Low-wake scheduling and hardware audio offload when EQ, speed, and live captions are inactive.",
+    ),
+    DirectUnprocessed(
+        id = "direct_unprocessed",
+        displayName = "Direct / Unprocessed",
+        description = "Bit-transparent bypass of all EQ, AutoEQ, BassBoost, Virtualizer, and PCM gain stages.",
+    ),
+    ;
+
+    companion object {
+        fun fromId(id: String?): AudioProcessingMode =
+            entries.firstOrNull { it.id.equals(id, ignoreCase = true) } ?: Standard
+    }
+}
+
+/**
  * Hardware-reported equalizer band metadata queried dynamically from
- * [android.media.audiofx.Equalizer] (never hardcoded).
+ * [android.media.audiofx.Equalizer] or 10-band parametric DSP.
  */
 data class EqualizerBandInfo(
     val index: Int,
@@ -69,6 +110,7 @@ data class EqualizerPreset(
     val isBuiltIn: Boolean,
     val bandLevelsMb: List<Int> = emptyList(),
     val bandFrequenciesHz: List<Int> = emptyList(),
+    val parametricBands: List<ParametricBand> = emptyList(),
     val preampDb: Float = 0f,
     val bassBoostStrength: Int = 0,
     val virtualizerStrength: Int = 0,
@@ -79,10 +121,15 @@ data class EqualizerPreset(
 )
 
 /**
- * Live audio output pipeline diagnostics reported directly from Media3 / AudioSink.
+ * Live audio output pipeline diagnostics reported directly from Media3 / AudioSink (Phase 7).
  */
 data class AudioOutputDiagnostics(
     val codecMimeType: String? = null,
+    val containerMimeType: String? = null,
+    val decoderName: String? = null,
+    val bitrateKbps: Int = 0,
+    val sourceSampleRateHz: Int = 0,
+    val sourceBitDepth: Int = 0,
     val sampleRateHz: Int = 0,
     val channelCount: Int = 0,
     val pcmEncoding: Int = 0,
@@ -90,6 +137,14 @@ data class AudioOutputDiagnostics(
     val floatOutputEnabled: Boolean = true,
     val dspBypassed: Boolean = true,
     val appliedHeadroomDb: Float = 0f,
+    val clippedSamplesCount: Long = 0L,
+    val outputDeviceName: String = "Phone Speaker",
+    val outputDeviceTypeLabel: String = "Built-in Speaker",
+    val activeProcessingMode: AudioProcessingMode = AudioProcessingMode.Standard,
+    val audioOffloadActive: Boolean = false,
+    val normalizationDecision: UnifiedNormalizationDecision = UnifiedNormalizationDecision(),
+    val voiceEnhancementActive: Boolean = false,
+    val activeVoiceProfileName: String = "Off",
 ) {
     val encodingLabel: String
         get() = when (pcmEncoding) {
@@ -99,39 +154,91 @@ data class AudioOutputDiagnostics(
             androidx.media3.common.C.ENCODING_PCM_16BIT -> "16-bit PCM"
             else -> "Standard PCM"
         }
+
+    val effectiveDecoderLabel: String
+        get() = when {
+            !decoderName.isNullOrBlank() -> decoderName
+            codecMimeType?.contains("flac", ignoreCase = true) == true ||
+                codecMimeType?.contains("opus", ignoreCase = true) == true ||
+                codecMimeType?.contains("vorbis", ignoreCase = true) == true ||
+                codecMimeType?.contains("alac", ignoreCase = true) == true -> "Media3 / FFmpeg"
+            !codecMimeType.isNullOrBlank() -> "MediaCodec Hardware"
+            else -> "Idle"
+        }
 }
 
 /**
- * Complete reactive UI state for the Equalizer & Audio Controls sheet.
+ * Complete reactive UI state for the Equalizer, Parametric Biquad DSP & AutoEQ sheet.
  */
 data class EqualizerUiState(
     val enabled: Boolean = false,
     val selectedPresetId: String = BuiltInEqualizerPresets.FlatId,
     val bandLevelsMb: List<Int> = emptyList(),
+    val parametricBands: List<ParametricBand> = ParametricBiquadMath.defaultTenBands(),
     val preampDb: Float = 0f,
     val autoClippingProtection: Boolean = true,
+    val limiterEnabled: Boolean = true,
     val effectiveHeadroomDb: Float = 0f,
     val bassBoostStrength: Int = 0,
     val virtualizerStrength: Int = 0,
     val balance: Float = 0f,
     val monoAudio: Boolean = false,
+    val activeAutoEqProfile: AutoEqHeadphoneProfile? = null,
+    val autoEqAutoSwitchByDevice: Boolean = false,
+    val devicePresetMappings: Map<String, String> = emptyMap(),
+    val connectedOutputDevice: ConnectedAudioOutputDevice = ConnectedAudioOutputDevice(
+        deviceKey = "speaker:builtin",
+        displayName = "Phone Speaker",
+        typeLabel = "Built-in Speaker",
+        isHeadphoneOrExternal = false,
+    ),
+    val audioProcessingMode: AudioProcessingMode = AudioProcessingMode.Standard,
     val capabilities: EqualizerCapabilities = EqualizerCapabilities(),
     val customPresets: List<EqualizerPreset> = emptyList(),
     val diagnostics: AudioOutputDiagnostics = AudioOutputDiagnostics(),
+    // Feature 1: ReplayGain & Intelligent Loudness Normalization
+    val normalizationEnabled: Boolean = false,
+    val replayGainMode: ReplayGainMode = ReplayGainMode.Smart,
+    val loudnessNormalizationEnabled: Boolean = true,
+    val targetLoudnessLufs: Float = -14.0f,
+    val targetPodcastLoudnessLufs: Float = -16.0f,
+    val truePeakCeilingDb: Float = -1.0f,
+    val normalizationPreventClipping: Boolean = true,
+    val normalizationPreampDb: Float = 0.0f,
+    val normalizationMaxGainDb: Float = 12.0f,
+    // Feature 2: Professional Voice Enhancement
+    val voiceEnhancementEnabled: Boolean = false,
+    val voiceEnhancementAutoForPodcasts: Boolean = true,
+    val selectedVoicePresetId: String = BuiltInVoiceEnhancementPresets.ClearSpeechId,
+    val activeVoiceProfile: VoiceEnhancementProfile = BuiltInVoiceEnhancementPresets.all[1],
+    val customVoiceProfiles: List<VoiceEnhancementProfile> = emptyList(),
+    val isCurrentContentPodcast: Boolean = false,
 ) {
     val allPresets: List<EqualizerPreset>
         get() = BuiltInEqualizerPresets.allBuiltIn(capabilities) + customPresets
+
+    val allVoiceProfiles: List<VoiceEnhancementProfile>
+        get() = BuiltInVoiceEnhancementPresets.all + customVoiceProfiles
+
+    val isVoiceEnhancementEffectivelyActive: Boolean
+        get() = audioProcessingMode != AudioProcessingMode.DirectUnprocessed &&
+            (voiceEnhancementEnabled || (voiceEnhancementAutoForPodcasts && isCurrentContentPodcast))
 }
 
 /**
- * 12 musically calibrated built-in presets mapped dynamically to ANY device's reported
- * equalizer band count, center frequencies, and gain limits via log-frequency interpolation.
+ * Musically calibrated built-in presets mapped dynamically to ANY device's reported
+ * equalizer band count, center frequencies, and gain limits via log-frequency interpolation,
+ * plus exact 10-band parametric biquad definitions.
  */
 object BuiltInEqualizerPresets {
     const val FlatId = "flat"
+    const val BalancedId = "balanced"
     const val BassBoostId = "bass_boost"
+    const val DeepBassId = "deep_bass"
     const val TrebleBoostId = "treble_boost"
     const val VocalId = "vocal"
+    const val VocalClarityId = "vocal_clarity"
+    const val PodcastVoiceId = "podcast_voice"
     const val ClassicalId = "classical"
     const val JazzId = "jazz"
     const val RockId = "rock"
@@ -152,16 +259,20 @@ object BuiltInEqualizerPresets {
 
     val specs: List<BuiltInSpec> = listOf(
         BuiltInSpec(FlatId, "Flat", floatArrayOf(0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f)),
+        BuiltInSpec(BalancedId, "Balanced", floatArrayOf(2.0f, 1.5f, 0.0f, 0.5f, 1.5f, 2.0f, 2.0f)),
         BuiltInSpec(BassBoostId, "Bass Boost", floatArrayOf(5.5f, 4.0f, 1.5f, 0.0f, 0.0f, 0.5f, 0.5f)),
+        BuiltInSpec(DeepBassId, "Deep Bass", floatArrayOf(6.5f, 5.0f, 1.8f, -0.5f, 0.5f, 1.5f, 1.5f)),
+        BuiltInSpec(VocalClarityId, "Vocal Clarity", floatArrayOf(-2.0f, -1.0f, 1.5f, 3.8f, 4.2f, 2.0f, 0.5f)),
+        BuiltInSpec(PodcastVoiceId, "Podcast Voice", floatArrayOf(-3.5f, -1.0f, 2.0f, 4.0f, 4.5f, 1.5f, -1.5f)),
+        BuiltInSpec(AcousticId, "Acoustic", floatArrayOf(2.5f, 2.0f, 1.0f, 1.5f, 2.5f, 2.0f, 1.5f)),
+        BuiltInSpec(ClassicalId, "Classical", floatArrayOf(3.0f, 2.0f, 0.0f, -0.5f, 1.0f, 2.5f, 3.5f)),
+        BuiltInSpec(RockId, "Rock", floatArrayOf(4.5f, 3.0f, -1.0f, -1.5f, 2.0f, 3.5f, 4.0f)),
+        BuiltInSpec(ElectronicId, "Electronic", floatArrayOf(5.0f, 3.5f, 0.5f, -1.5f, 1.5f, 3.5f, 4.5f)),
+        BuiltInSpec(JazzId, "Jazz", floatArrayOf(2.5f, 1.5f, -1.0f, 1.5f, 2.5f, 2.0f, 1.5f)),
+        BuiltInSpec(PopId, "Pop", floatArrayOf(-1.0f, 1.5f, 3.0f, 3.5f, 2.0f, 0.5f, -0.5f)),
+        BuiltInSpec(HipHopId, "Hip-Hop", floatArrayOf(5.5f, 4.5f, 1.0f, -1.0f, 1.0f, 2.5f, 2.0f)),
         BuiltInSpec(TrebleBoostId, "Treble Boost", floatArrayOf(0.0f, 0.0f, 0.0f, 0.5f, 2.5f, 4.5f, 5.5f)),
         BuiltInSpec(VocalId, "Vocal", floatArrayOf(-2.0f, -1.0f, 1.5f, 3.5f, 4.0f, 1.5f, -0.5f)),
-        BuiltInSpec(ClassicalId, "Classical", floatArrayOf(3.0f, 2.0f, 0.0f, -0.5f, 1.0f, 2.5f, 3.5f)),
-        BuiltInSpec(JazzId, "Jazz", floatArrayOf(2.5f, 1.5f, -1.0f, 1.5f, 2.5f, 2.0f, 1.5f)),
-        BuiltInSpec(RockId, "Rock", floatArrayOf(4.5f, 3.0f, -1.0f, -1.5f, 2.0f, 3.5f, 4.0f)),
-        BuiltInSpec(PopId, "Pop", floatArrayOf(-1.0f, 1.5f, 3.0f, 3.5f, 2.0f, 0.5f, -0.5f)),
-        BuiltInSpec(AcousticId, "Acoustic", floatArrayOf(2.5f, 2.0f, 1.0f, 1.5f, 2.5f, 2.0f, 1.5f)),
-        BuiltInSpec(ElectronicId, "Electronic", floatArrayOf(5.0f, 3.5f, 0.5f, -1.5f, 1.5f, 3.5f, 4.5f)),
-        BuiltInSpec(HipHopId, "Hip-Hop", floatArrayOf(5.5f, 4.5f, 1.0f, -1.0f, 1.0f, 2.5f, 2.0f)),
         BuiltInSpec(CustomId, "Custom", floatArrayOf(0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f)),
     )
 
@@ -171,14 +282,53 @@ object BuiltInEqualizerPresets {
 
     fun allBuiltIn(capabilities: EqualizerCapabilities): List<EqualizerPreset> =
         specs.map { spec ->
+            val levels = resolveBandLevelsMb(spec.id, capabilities)
             EqualizerPreset(
                 id = spec.id,
                 name = spec.name,
                 isBuiltIn = true,
-                bandLevelsMb = resolveBandLevelsMb(spec.id, capabilities),
+                bandLevelsMb = levels,
                 bandFrequenciesHz = capabilities.bands.map { it.centerFreqHz },
+                parametricBands = resolveParametricBands(spec.id, capabilities, levels),
             )
         }
+
+    fun resolveParametricBands(
+        presetId: String,
+        capabilities: EqualizerCapabilities,
+        bandLevelsMb: List<Int> = resolveBandLevelsMb(presetId, capabilities),
+    ): List<ParametricBand> {
+        val defaultFreqs = ParametricBiquadMath.DefaultTenBandFrequencies
+        return (0 until ParametricBiquadMath.MaxParametricBands).map { idx ->
+            val freq = capabilities.bands.getOrNull(idx)?.centerFreqHz?.toFloat()
+                ?: defaultFreqs[idx]
+            val gainDb = if (presetId == FlatId) {
+                0f
+            } else {
+                val mb = bandLevelsMb.getOrNull(idx) ?: run {
+                    val spec = specById(presetId)
+                    if (spec != null) (interpolateDb(freq.roundToInt(), anchorFreqsHz, spec.anchorGainsDb) * 100f).roundToInt()
+                    else 0
+                }
+                (mb / 100f).coerceIn(ParametricBiquadMath.MinUiGainDb, ParametricBiquadMath.MaxUiGainDb)
+            }
+            val filterType = when {
+                presetId == PodcastVoiceId && idx == 0 -> ParametricFilterType.HIGH_PASS
+                idx == 0 -> ParametricFilterType.LOW_SHELF
+                idx == ParametricBiquadMath.MaxParametricBands - 1 -> ParametricFilterType.HIGH_SHELF
+                else -> ParametricFilterType.PEAKING
+            }
+            val resolvedFreq = if (presetId == PodcastVoiceId && idx == 0) 75f else freq
+            ParametricBand(
+                index = idx,
+                enabled = true,
+                filterType = filterType,
+                frequencyHz = resolvedFreq,
+                gainDb = gainDb,
+                q = ParametricBiquadMath.DefaultQ,
+            )
+        }
+    }
 
     /**
      * Maps a built-in preset curve onto the device's actual bands via log2-frequency interpolation,
@@ -256,12 +406,21 @@ object BuiltInEqualizerPresets {
         eqEnabled: Boolean,
         autoClippingProtection: Boolean,
         bandLevelsMb: List<Int>,
+        parametricBands: List<ParametricBand> = emptyList(),
     ): Float {
-        if (!eqEnabled || !autoClippingProtection || bandLevelsMb.isEmpty()) return 0f
-        val maxBoostMb = (bandLevelsMb.maxOrNull() ?: 0).coerceAtLeast(0)
-        if (maxBoostMb <= 0) return 0f
-        // Attenuate by the peak band boost (capped at -12 dB) so positive EQ peaks stay below 0 dBFS
-        return -(maxBoostMb / 100f).coerceAtMost(12.0f)
+        if (!eqEnabled || !autoClippingProtection) return 0f
+        val maxBandMb = (bandLevelsMb.maxOrNull() ?: 0).coerceAtLeast(0)
+        val bandHeadroom = if (maxBandMb > 0) -(maxBandMb / 100f).coerceAtMost(12.0f) else 0f
+        val parametricHeadroom = if (parametricBands.isNotEmpty()) {
+            ParametricBiquadMath.computeCascadeAutoHeadroomDb(
+                eqEnabled = true,
+                autoClippingProtection = true,
+                bands = parametricBands,
+            )
+        } else {
+            0f
+        }
+        return minOf(bandHeadroom, parametricHeadroom)
     }
 
     fun parseCsvInts(csv: String): List<Int> =

@@ -64,22 +64,22 @@ internal const val LivingArtworkFragmentShader = """
   void main() {
     vec2 uv = gl_FragCoord.xy / uResolution;
     uv.y = 1.0 - uv.y;
-    float t = uTime * 0.018;
+    float t = uTime * 0.052;
 
     float n1 = snoise(vec3(uv * 0.9,                    t + 0.0))  * 0.5 + 0.5;
     float n2 = snoise(vec3(uv * 1.1 + vec2(17.3,  9.1), t + 6.3))  * 0.5 + 0.5;
     float n3 = snoise(vec3(uv * 0.8 + vec2( 8.7, 23.4), t + 12.7)) * 0.5 + 0.5;
 
-    const float SHARP = 10.0;
+    const float SHARP = 8.5;
     float e1 = exp((n1 - 0.5) * SHARP);
     float e2 = exp((n2 - 0.5) * SHARP);
     float e3 = exp((n3 - 0.5) * SHARP);
     float total = e1 + e2 + e3;
     vec3 color = uColor1*(e1/total) + uColor2*(e2/total) + uColor3*(e3/total);
 
-    color = mix(uBase, color, 0.88);
+    color = mix(uBase, color, 0.92);
     float luma = dot(color, vec3(0.2126, 0.7152, 0.0722));
-    color *= 1.0 - smoothstep(0.55, 0.9, luma) * 0.22;
+    color *= 1.0 - smoothstep(0.62, 0.94, luma) * 0.18;
     float dither = fract(52.9829189 * fract(dot(gl_FragCoord.xy, vec2(0.06711056, 0.00583715))));
     color += vec3((dither - 0.5) / 255.0);
     gl_FragColor = vec4(color, 1.0);

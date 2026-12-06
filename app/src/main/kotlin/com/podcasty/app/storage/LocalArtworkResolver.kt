@@ -62,24 +62,35 @@ class LocalArtworkResolver(private val context: Context) {
         mediaStoreAudioUri: Uri? = null,
         directFilePath: String? = null,
         preExtractedPictures: Array<Picture>? = null,
+        episodeId: String? = null,
+        existingCachedArtworkPath: String? = null,
     ): String? {
-        // 1. TagLib ALL embedded pictures (Front Cover, Other/0x00, FLAC METADATA_BLOCK_PICTURE, M4A covr, OGG/OPUS)
+        // 1. User-selected custom artwork (never overwritten by automatic repair or rescans)
+        if (!episodeId.isNullOrBlank()) {
+            findUserCustomArtworkFile(episodeId)?.let { return it.absolutePath }
+        }
+        if (isUserCustomArtwork(episodeId, existingCachedArtworkPath)) {
+            return existingCachedArtworkPath
+        }
+
+        // 2. Valid embedded front-cover artwork (TagLib -> Direct Container Parser -> MediaMetadataRetriever)
         extractViaTagLibPictures(audioUri, existingFileDescriptor, preExtractedPictures)?.let { return it }
-
-        // 2. Pure-Kotlin container metadata parser (FLAC Block type 6 & VORBIS_COMMENT, Ogg/Opus METADATA_BLOCK_PICTURE, ID3v2 APIC/PIC)
         extractViaDirectContainerParser(audioUri, existingFileDescriptor)?.let { return it }
-
-        // 3. Android MediaMetadataRetriever.getEmbeddedPicture() fallback
         extractViaMediaMetadataRetriever(audioUri)?.let { return it }
 
-        // 3. Android MediaStore thumbnail API (for content://media/... URIs)
+        // 3. Previously verified cached artwork
+        if (!existingCachedArtworkPath.isNullOrBlank() && isUsableCachedArtworkFile(existingCachedArtworkPath)) {
+            return existingCachedArtworkPath
+        }
+
+        // 4. Accessible MediaStore artwork
         val msUri = mediaStoreAudioUri
             ?: audioUri.takeIf { it.authority == MediaStore.AUTHORITY || it.toString().startsWith("content://media/") }
         if (msUri != null) {
             extractViaMediaStoreThumbnail(msUri)?.let { return it }
         }
 
-        // 4. Accessible same-directory folder cover image (cover.jpg, folder.jpg, front.jpg, cover.png, ...)
+        // 5. Associated local folder artwork (cover.jpg, folder.jpg, front.png, album.jpg, ...)
         if (folderCoverUri != null) {
             val memoKey = folderCoverUri.toString()
             if (folderCoverMemo != null && folderCoverMemo.containsKey(memoKey)) {
@@ -93,7 +104,7 @@ class LocalArtworkResolver(private val context: Context) {
             if (resolved != null) return resolved
         }
 
-        // 4b. Direct filesystem sibling cover image (for MediaStore / file:// tracks with readable parent dir)
+        // 5b. Direct filesystem sibling cover image (for MediaStore / file:// tracks with readable parent dir)
         val pathForDir = directFilePath
             ?: audioUri.takeIf { it.scheme.equals("file", ignoreCase = true) }?.path
             ?: resolveMediaStoreDataPath(msUri)
@@ -117,8 +128,45 @@ class LocalArtworkResolver(private val context: Context) {
         return null
     }
 
+    fun isUserCustomArtwork(episodeId: String?, path: String?): Boolean {
+        if (path.isNullOrBlank()) return false
+        val file = File(path)
+        if (!file.name.startsWith("custom_art_")) return false
+        if (episodeId != null && !file.name.startsWith("custom_art_${episodeId}")) return false
+        return isUsableCachedArtworkFile(path)
+    }
+
+    fun findUserCustomArtworkFile(episodeId: String): File? {
+        val exts = listOf("gif", "webp", "jpg", "png")
+        for (ext in exts) {
+            val candidate = File(persistentArtworkDir, "custom_art_${episodeId}.$ext")
+            if (candidate.isFile && isUsableCachedArtworkFile(candidate.absolutePath)) {
+                return candidate
+            }
+        }
+        return null
+    }
+
+    fun saveUserCustomArtwork(episodeId: String, rawBytes: ByteArray): String? {
+        val validatedPath = validateAndCacheImageBytes(rawBytes) ?: return null
+        val src = File(validatedPath)
+        if (!src.isFile) return null
+        val ext = src.extension.ifBlank { "jpg" }
+        // Remove any older custom artwork with different extensions for this episode
+        listOf("gif", "webp", "jpg", "png").forEach { e ->
+            File(persistentArtworkDir, "custom_art_${episodeId}.$e").delete()
+        }
+        val dest = File(persistentArtworkDir, "custom_art_${episodeId}.$ext")
+        return runCatching {
+            src.copyTo(dest, overwrite = true)
+            dest.absolutePath
+        }.getOrNull()
+    }
+
     /**
      * Validates, downsamples, and stores raw image bytes in the persistent artwork cache.
+     * Preserves genuine Animated GIF and Animated WebP files intact so their animation frames
+     * are not flattened into a single static frame.
      * Rejects empty, oversized, or corrupted payloads so invalid bytes never poison the DB.
      */
     fun validateAndCacheImageBytes(rawBytes: ByteArray): String? {
@@ -128,6 +176,22 @@ class LocalArtworkResolver(private val context: Context) {
             BitmapFactory.decodeByteArray(rawBytes, 0, rawBytes.size, bounds)
             if (bounds.outWidth <= 0 || bounds.outHeight <= 0) {
                 return@runCatching null
+            }
+
+            // Preserve animated GIF / animated WebP byte streams directly without flattening frames
+            val animatedExt = detectAnimatedGifOrWebpExtension(rawBytes)
+            if (animatedExt != null && rawBytes.size <= MaxAnimatedArtworkBytes) {
+                val hash = shortHashBytes(rawBytes)
+                val target = File(persistentArtworkDir, "art_$hash.$animatedExt")
+                if (!target.exists() || target.length() <= 32L) {
+                    val tmp = File(persistentArtworkDir, "art_${hash}_${System.nanoTime()}.tmp")
+                    tmp.writeBytes(rawBytes)
+                    if (!tmp.renameTo(target)) {
+                        target.writeBytes(rawBytes)
+                        tmp.delete()
+                    }
+                }
+                return@runCatching target.absolutePath
             }
 
             val sample = computeInSampleSize(bounds.outWidth, bounds.outHeight, MaxCachedArtworkPx)
@@ -418,19 +482,22 @@ class LocalArtworkResolver(private val context: Context) {
     }
 
     companion object {
-        const val CurrentArtworkResolverVersion = 5
+        const val CurrentArtworkResolverVersion = 6
         private const val MaxCachedArtworkPx = 512
         private const val MaxRawArtworkBytes = 16 * 1024 * 1024 // 16 MB safety cap against OOM
+        private const val MaxAnimatedArtworkBytes = 10 * 1024 * 1024 // 10 MB cap for animated GIF / WebP covers
 
         private val FolderCoverNamesOrdered = listOf(
+            "cover.gif",
+            "cover.webp",
             "cover.jpg",
             "cover.jpeg",
             "cover.png",
-            "cover.webp",
+            "folder.gif",
+            "folder.webp",
             "folder.jpg",
             "folder.jpeg",
             "folder.png",
-            "folder.webp",
             "front.jpg",
             "front.jpeg",
             "front.png",
@@ -446,6 +513,43 @@ class LocalArtworkResolver(private val context: Context) {
             "artwork.png",
             "albumartsmall.jpg",
         )
+
+        /**
+         * Returns "gif" or "webp" when [rawBytes] contains an Animated GIF (multiple frames)
+         * or Animated WebP (VP8X animation bit or ANIM/ANMF chunks), or null for static images.
+         */
+        internal fun detectAnimatedGifOrWebpExtension(rawBytes: ByteArray): String? {
+            if (rawBytes.size < 16) return null
+            // GIF87a or GIF89a with >= 2 Graphic Control Extensions (0x21 0xF9) or image descriptors (0x2C)
+            if (rawBytes[0] == 'G'.code.toByte() && rawBytes[1] == 'I'.code.toByte() &&
+                rawBytes[2] == 'F'.code.toByte() && rawBytes[3] == '8'.code.toByte()
+            ) {
+                var gceCount = 0
+                val limit = minOf(rawBytes.size - 2, 256 * 1024)
+                for (i in 6 until limit) {
+                    if (rawBytes[i] == 0x21.toByte() && rawBytes[i + 1] == 0xF9.toByte()) {
+                        gceCount++
+                        if (gceCount >= 2) return "gif"
+                    }
+                }
+                return null
+            }
+            // RIFF....WEBP with ANIM / ANMF or VP8X animation flag (bit 1 = 0x02 at offset 20)
+            if (rawBytes[0] == 'R'.code.toByte() && rawBytes[1] == 'I'.code.toByte() &&
+                rawBytes[2] == 'F'.code.toByte() && rawBytes[3] == 'F'.code.toByte() &&
+                rawBytes[8] == 'W'.code.toByte() && rawBytes[9] == 'E'.code.toByte() &&
+                rawBytes[10] == 'B'.code.toByte() && rawBytes[11] == 'P'.code.toByte()
+            ) {
+                val headLen = minOf(rawBytes.size, 128)
+                val ascii = String(rawBytes, 0, headLen, Charsets.ISO_8859_1)
+                if (ascii.contains("ANIM") || ascii.contains("ANMF")) return "webp"
+                if (rawBytes.size > 21 && ascii.substring(12, 16) == "VP8X") {
+                    val flags = rawBytes[20].toInt() and 0xFF
+                    if ((flags and 0x02) != 0) return "webp"
+                }
+            }
+            return null
+        }
 
         /**
          * Returns 0..N priority for recognized folder cover filenames (lower = higher priority),

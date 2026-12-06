@@ -1199,7 +1199,10 @@ class LocalMusicScanner(
             existing.fileSizeBytes != file.sizeBytes ||
                 (file.lastModified > 0L && existing.lastModifiedMs != file.lastModified)
             )
-        var artworkPath = if (forceReextractArtwork || fileModifiedOrResized) {
+        val existingCustomArtwork = existing?.artworkAsset?.takeIf {
+            artworkResolver.isUserCustomArtwork(stableId, it)
+        }
+        var artworkPath = existingCustomArtwork ?: if (forceReextractArtwork || fileModifiedOrResized) {
             null
         } else {
             existing?.artworkAsset?.takeIf {
@@ -1267,6 +1270,8 @@ class LocalMusicScanner(
                         folderCoverUri = file.folderCoverUri,
                         folderCoverMemo = folderCoverMemo,
                         preExtractedPictures = metaPictures?.takeIf { it.isNotEmpty() },
+                        episodeId = stableId,
+                        existingCachedArtworkPath = existing?.artworkAsset,
                     )
                     extractedArtworkViaResolver = true
                 }
@@ -1279,6 +1284,8 @@ class LocalMusicScanner(
                 existingFileDescriptor = null,
                 folderCoverUri = file.folderCoverUri,
                 folderCoverMemo = folderCoverMemo,
+                episodeId = stableId,
+                existingCachedArtworkPath = existing?.artworkAsset,
             )
             extractedArtworkViaResolver = true
         }
@@ -1460,7 +1467,7 @@ class LocalMusicScanner(
         private const val MaxDirectoryDepth = 32
         private const val MaxDirectoriesPerScan = 25_000
         private const val ProgressEmitIntervalMs = 300L
-        private val SidecarExtensions = setOf("lrc", "srt", "vtt")
+        private val SidecarExtensions = setOf("elrc", "lrc", "ttml", "dfxp", "srt", "vtt")
 
         fun stableLocalEpisodeId(uriString: String): String = "local_${shortHash(uriString)}"
 

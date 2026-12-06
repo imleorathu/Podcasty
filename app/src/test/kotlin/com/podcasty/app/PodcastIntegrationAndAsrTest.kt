@@ -676,9 +676,9 @@ class PodcastIntegrationAndAsrTest {
 
     @Test
     fun lockScreenLyrics_syncsTimelineEnhancedLrcSeekAndFormatsCompanionDisplay() {
-        // 1. Default user settings enable lock-screen lyrics and haven't prompted notification permission yet
+        // 1. Default user settings keep notification lyrics disabled by default for privacy and haven't prompted notification permission yet
         val defaultSettings = PodcastUserSettings()
-        assertTrue(defaultSettings.showLockScreenLyrics)
+        assertFalse(defaultSettings.showLockScreenLyrics)
         assertFalse(defaultSettings.hasRequestedNotificationPermission)
 
         // 2. Enhanced LRC + standard LRC timestamps parse accurately with timing intact

@@ -10,9 +10,11 @@ import android.graphics.Bitmap
 import android.opengl.EGL14
 import android.opengl.EGLConfig
 import android.opengl.GLES20
+import android.os.Build
 import android.os.Handler
 import android.os.HandlerThread
 import android.os.Looper
+import android.os.PowerManager
 import android.provider.Settings
 import androidx.compose.foundation.Image
 import androidx.compose.foundation.layout.Box
@@ -48,6 +50,8 @@ internal fun LivingArtworkBackground(
     palette: FloatArray?,
     isPlaying: Boolean,
     onFailure: () -> Unit,
+    motionIntensity: Float = 1.0f,
+    blurIntensity: Float = 1.0f,
 ) {
     val context = LocalContext.current
     val lifecycle = LocalLifecycleOwner.current.lifecycle
@@ -72,13 +76,22 @@ internal fun LivingArtworkBackground(
 
     val renderer = remember { LivingArtworkRenderer(onFrame = { image = it }, onFailure = onFailure) }
     DisposableEffect(renderer) { onDispose { renderer.close() } }
-    LaunchedEffect(palette?.toList(), isPlaying, lifecycleState, motionEnabled, size) {
+    val powerManager = remember(context) { context.getSystemService(PowerManager::class.java) }
+    LaunchedEffect(palette?.toList(), isPlaying, lifecycleState, motionEnabled, size, motionIntensity) {
+        val isPowerSave = powerManager?.isPowerSaveMode == true
+        val isThermalThrottled = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
+            (powerManager?.currentThermalStatus ?: PowerManager.THERMAL_STATUS_NONE) >=
+                PowerManager.THERMAL_STATUS_MODERATE
+        } else {
+            false
+        }
         renderer.update(
             colors = palette,
             isPlaying = isPlaying,
-            started = lifecycleState.isAtLeast(Lifecycle.State.STARTED),
-            animations = motionEnabled,
+            started = lifecycleState.isAtLeast(Lifecycle.State.RESUMED) && !isPowerSave && !isThermalThrottled,
+            animations = motionEnabled && !isPowerSave && !isThermalThrottled && motionIntensity > 0.02f,
             size = size,
+            motionSpeed = motionIntensity.coerceIn(0f, 2f),
         )
     }
 
@@ -90,8 +103,7 @@ internal fun LivingArtworkBackground(
                 contentScale = ContentScale.FillBounds,
                 modifier = Modifier
                     .fillMaxSize()
-                    .graphicsLayer { scaleX = 1.2f; scaleY = 1.2f }
-                    .blur(32.dp, edgeTreatment = BlurredEdgeTreatment.Unbounded),
+                    .graphicsLayer { scaleX = 1.16f; scaleY = 1.16f },
             )
             ArtworkDither()
         }
@@ -125,6 +137,7 @@ private class LivingArtworkRenderer(
     private var playing = false
     @Volatile private var active = false
     private var motion = true
+    private var motionSpeed = 1.0f
     private var failed = false
     @Volatile private var closed = false
     @Volatile private var pendingImage: ImageBitmap? = null
@@ -143,7 +156,7 @@ private class LivingArtworkRenderer(
                 val now = System.nanoTime()
                 val delta = if (lastFrame == 0L) 0f else ((now - lastFrame) / 1_000_000_000f).coerceAtMost(0.1f)
                 lastFrame = now
-                if (motion) time += delta * if (playing) 1f else 0.1f
+                if (motion) time += delta * motionSpeed * if (playing) 1f else 0.1f
                 val current = paletteAnimation.frame(delta, motion) ?: return
                 GLES20.glViewport(0, 0, width, height)
                 GLES20.glUseProgram(program)
@@ -170,15 +183,23 @@ private class LivingArtworkRenderer(
                 pendingImage = imagePool[idx] ?: bitmap.asImageBitmap().also { imagePool[idx] = it }
                 mainHandler.removeCallbacks(publishFrame)
                 mainHandler.post(publishFrame)
-                // When paused (0.1x drift), 100ms cadence is visually identical while cutting GPU/CPU drain 3x
-                if (motion) handler.postDelayed(this, if (playing) 34L else 100L)
+                // Only continue continuous shader frames while actively playing; when paused,
+                // render the static settled palette frame and stop scheduling background wakeups.
+                if (motion && playing) handler.postDelayed(this, 50L)
             } catch (error: Exception) {
                 fail(error)
             }
         }
     }
 
-    fun update(colors: FloatArray?, isPlaying: Boolean, started: Boolean, animations: Boolean, size: IntSize) {
+    fun update(
+        colors: FloatArray?,
+        isPlaying: Boolean,
+        started: Boolean,
+        animations: Boolean,
+        size: IntSize,
+        motionSpeed: Float = 1.0f,
+    ) {
         if (closed) return
         handler.post {
             if (failed || closed) return@post
@@ -186,6 +207,7 @@ private class LivingArtworkRenderer(
             playing = isPlaying
             active = started
             motion = animations
+            this.motionSpeed = motionSpeed.coerceIn(0f, 2f)
             try {
                 if (active && size.width > 0 && size.height > 0) {
                     resize((size.width * 0.15f).toInt().coerceAtLeast(1), (size.height * 0.15f).toInt().coerceAtLeast(1))

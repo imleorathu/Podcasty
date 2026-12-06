@@ -68,6 +68,7 @@ import sh.calvin.reorderable.ReorderableItem
 import sh.calvin.reorderable.rememberReorderableLazyListState
 import com.podcasty.app.R
 import com.podcasty.app.domain.Episode
+import com.podcasty.app.domain.MediaContentType
 import com.podcasty.app.domain.PlaybackQueueSnapshot
 import com.podcasty.app.domain.RepeatMode
 import com.podcasty.app.ui.components.EpisodeContextBottomSheetRequest
@@ -100,6 +101,7 @@ internal fun FullScreenQueuePanel(
     onShuffleChange: (Boolean) -> Unit,
     onRepeatModeChange: (RepeatMode) -> Unit,
     onOpenQueueManager: () -> Unit = {},
+    onSwitchQueueDomain: (MediaContentType) -> Unit = {},
     onSaveToggle: (String, Boolean) -> Unit = { _, _ -> },
     onDownloadToggle: (String, Boolean) -> Unit = { _, _ -> },
     onEpisodeGoToPodcast: (String) -> Unit = {},
@@ -140,6 +142,56 @@ internal fun FullScreenQueuePanel(
     }
 
     Column(modifier = modifier) {
+        Row(
+            modifier = Modifier
+                .fillMaxWidth()
+                .padding(horizontal = QueuePanelRowHorizontalPadding),
+            horizontalArrangement = Arrangement.spacedBy(8.dp),
+            verticalAlignment = Alignment.CenterVertically,
+        ) {
+            val isMusicDomain = queue.queueDomain == MediaContentType.Music
+            Box(
+                modifier = Modifier
+                    .clip(RoundedCornerShape(999.dp))
+                    .background(
+                        if (isMusicDomain) colors.onPrimary.copy(alpha = 0.24f) else colors.onPrimary.copy(alpha = 0.08f),
+                    )
+                    .clickable { onSwitchQueueDomain(MediaContentType.Music) }
+                    .padding(horizontal = 12.dp, vertical = 6.dp),
+            ) {
+                Text(
+                    text = "Music Queue",
+                    color = if (isMusicDomain) colors.onPrimary else colors.onPrimary.copy(alpha = 0.72f),
+                    style = MaterialTheme.typography.labelMedium.copy(
+                        fontWeight = if (isMusicDomain) FontWeight.Bold else FontWeight.Medium,
+                    ),
+                )
+            }
+            Box(
+                modifier = Modifier
+                    .clip(RoundedCornerShape(999.dp))
+                    .background(
+                        if (!isMusicDomain) colors.onPrimary.copy(alpha = 0.24f) else colors.onPrimary.copy(alpha = 0.08f),
+                    )
+                    .clickable { onSwitchQueueDomain(MediaContentType.Podcast) }
+                    .padding(horizontal = 12.dp, vertical = 6.dp),
+            ) {
+                Text(
+                    text = "Podcast Queue",
+                    color = if (!isMusicDomain) colors.onPrimary else colors.onPrimary.copy(alpha = 0.72f),
+                    style = MaterialTheme.typography.labelMedium.copy(
+                        fontWeight = if (!isMusicDomain) FontWeight.Bold else FontWeight.Medium,
+                    ),
+                )
+            }
+            Spacer(Modifier.weight(1f))
+            Text(
+                text = "${queue.activeEpisodeIds.size} items · ${String.format(java.util.Locale.US, "%.2fx", queue.playbackSpeed).replace(".00x", "x").replace("0x", "x")}",
+                color = colors.onPrimary.copy(alpha = 0.68f),
+                style = MaterialTheme.typography.labelSmall,
+            )
+        }
+        Spacer(Modifier.height(8.dp))
         Row(
             modifier = Modifier
                 .fillMaxWidth()

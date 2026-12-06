@@ -243,6 +243,7 @@ fun SearchScreen(
     onPodcastPlayNext: (List<String>) -> Unit,
     onPodcastAddToQueue: (List<String>) -> Unit,
     onPodcastSaveAll: (List<String>) -> Unit,
+    onOpenSpokenWordSearch: (initialQuery: String) -> Unit = {},
     modifier: Modifier = Modifier,
 ) {
     val colors = LocalPodcastyColors.current
@@ -259,6 +260,42 @@ fun SearchScreen(
                 onSubmit = { onSubmitQuery(uiState.query) },
                 modifier = Modifier.padding(top = contentPadding.calculateTopPadding()),
             )
+            Box(
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .padding(horizontal = 24.dp, vertical = 6.dp)
+                    .clip(RoundedCornerShape(14.dp))
+                    .background(colors.primary.copy(alpha = 0.14f))
+                    .clickable { onOpenSpokenWordSearch(uiState.query) }
+                    .padding(horizontal = 14.dp, vertical = 10.dp),
+            ) {
+                Row(
+                    verticalAlignment = Alignment.CenterVertically,
+                    horizontalArrangement = Arrangement.spacedBy(10.dp),
+                ) {
+                    MaterialSymbol(MaterialSymbols.Lyrics, null, size = 18.dp, tint = colors.primary)
+                    Column(Modifier.weight(1f)) {
+                        Text(
+                            text = if (uiState.query.isBlank()) {
+                                "Search Spoken Words Inside Podcast Episodes"
+                            } else {
+                                "Search Spoken Words for “${uiState.query.trim()}” across episodes"
+                            },
+                            style = MaterialTheme.typography.labelLarge.copy(fontWeight = FontWeight.SemiBold),
+                            color = colors.primary,
+                            maxLines = 1,
+                            overflow = TextOverflow.Ellipsis,
+                        )
+                        Text(
+                            text = "Find exact timestamps and transcript snippets across podcast episodes",
+                            style = MaterialTheme.typography.bodySmall,
+                            color = colors.textMuted,
+                            maxLines = 1,
+                            overflow = TextOverflow.Ellipsis,
+                        )
+                    }
+                }
+            }
             if (uiState.query.isNotBlank()) {
                 Row(Modifier.fillMaxWidth().padding(horizontal = 24.dp), horizontalArrangement = Arrangement.spacedBy(8.dp)) {
                     Selection(

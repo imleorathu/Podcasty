@@ -91,27 +91,217 @@ class PodcastPlaybackService : MediaSessionService() {
     private lateinit var sleepTimerManager: SleepTimerManager
 
     private lateinit var volumeFader: PlaybackVolumeFader
-    private var replayGainMode = 0
+    private var normalizationEnabled = false
+    private var replayGainMode = 3
+    private var loudnessNormalizationEnabled = true
+    private var targetLoudnessLufs = -14.0f
+    private var targetPodcastLoudnessLufs = -16.0f
+    private var truePeakCeilingDb = -1.0f
+    private var normalizationPreventClipping = true
+    private var normalizationPreampDb = 0.0f
+    private var normalizationMaxGainDb = 12.0f
+    private var activeMeterEpisodeId: String? = null
+    private var activeMeterSourceUri: String? = null
+    private var activeMeterTags: com.podcasty.app.audio.ParsedReplayGainTags? = null
     private var replayGainJob: Job? = null
 
+    @OptIn(UnstableApi::class)
+    private fun flushMeasuredLoudnessToCacheIfReady() {
+        val prevEpisodeId = activeMeterEpisodeId ?: return
+        val prevUri = activeMeterSourceUri.orEmpty()
+        val prevTags = activeMeterTags
+        val measured = sharedAudioDspProcessor.getMeasuredLoudnessSnapshot() ?: return
+        val (integratedLufs, truePeakLinear) = measured
+        serviceScope.launch(Dispatchers.IO) {
+            runCatching {
+                val dao = PodcastyDatabase.getInstance(applicationContext).dao()
+                val existing = dao.getAudioLoudnessByEpisodeId(prevEpisodeId)
+                dao.upsertAudioLoudness(
+                    com.podcasty.app.database.AudioLoudnessEntity(
+                        episodeId = prevEpisodeId,
+                        sourceUri = prevUri,
+                        lastModifiedMs = existing?.lastModifiedMs ?: 0L,
+                        replayGainTrackDb = prevTags?.trackGainDb ?: existing?.replayGainTrackDb,
+                        replayGainAlbumDb = prevTags?.albumGainDb ?: existing?.replayGainAlbumDb,
+                        replayGainTrackPeak = prevTags?.trackPeakLinear ?: existing?.replayGainTrackPeak,
+                        replayGainAlbumPeak = prevTags?.albumPeakLinear ?: existing?.replayGainAlbumPeak,
+                        integratedLufs = integratedLufs,
+                        truePeakLinear = maxOf(truePeakLinear, existing?.truePeakLinear ?: 0f),
+                        analyzedAt = System.currentTimeMillis(),
+                    ),
+                )
+            }
+        }
+    }
+
+    @OptIn(UnstableApi::class)
     private fun refreshReplayGain() {
         replayGainJob?.cancel()
-        sharedAudioEffectsEngine.setReplayGain(0f)
-        val item = exoPlayer?.currentMediaItem ?: return
-        val uri = item.localConfiguration?.uri ?: return
-        val mode = replayGainMode
-        if (mode == 0 || !isLocalPlayback()) return
+        val item = exoPlayer?.currentMediaItem
+        if (item == null) {
+            flushMeasuredLoudnessToCacheIfReady()
+            activeMeterEpisodeId = null
+            activeMeterSourceUri = null
+            activeMeterTags = null
+            sharedAudioEffectsEngine.applyUnifiedNormalization(com.podcasty.app.audio.UnifiedNormalizationDecision())
+            return
+        }
+        val mediaId = item.mediaId
+        val uri = item.localConfiguration?.uri
+        val uriStr = uri?.toString().orEmpty()
+        val extras = item.mediaMetadata.extras
+        val isPodcast = extras?.getBoolean(ExtraIsPodcastContent, false) == true
+        val isSequentialAlbum = extras?.getBoolean(ExtraIsSequentialAlbum, false) == true
+        val isShuffle = extras?.getBoolean(ExtraIsShuffleActive, false) == true
+
+        // Notify EqualizerController so Voice Enhancement can auto-activate for podcast episodes
+        // and auto-deactivate for music tracks.
+        (application as? PodcastyApplication)?.container?.equalizerController?.notifyCurrentContentIsPodcast(isPodcast)
+
+        if (activeMeterEpisodeId != null && activeMeterEpisodeId != mediaId) {
+            flushMeasuredLoudnessToCacheIfReady()
+            sharedAudioDspProcessor.resetRealtimeLoudnessMeter()
+        }
+        activeMeterEpisodeId = mediaId
+        activeMeterSourceUri = uriStr
+
+        if (!normalizationEnabled) {
+            sharedAudioEffectsEngine.applyUnifiedNormalization(
+                com.podcasty.app.audio.UnifiedNormalizationDecision(
+                    targetLufs = if (isPodcast) targetPodcastLoudnessLufs else targetLoudnessLufs,
+                    truePeakCeilingDb = truePeakCeilingDb,
+                ),
+            )
+            return
+        }
+
+        val normEnabledSnap = normalizationEnabled
+        val rgModeSnap = com.podcasty.app.audio.ReplayGainMode.fromId(replayGainMode)
+        val loudnessNormSnap = loudnessNormalizationEnabled
+        val targetMusicSnap = targetLoudnessLufs
+        val targetPodcastSnap = targetPodcastLoudnessLufs
+        val ceilingSnap = truePeakCeilingDb
+        val preventClipSnap = normalizationPreventClipping
+        val preampSnap = normalizationPreampDb
+        val maxGainSnap = normalizationMaxGainDb
+        val localFile = isLocalPlayback() && uri != null
+
         replayGainJob = serviceScope.launch {
-            val gain = withContext(Dispatchers.IO) {
-                runCatching {
-                    contentResolver.openFileDescriptor(uri, "r")?.use { descriptor ->
-                        val metadata = TagLib.getMetadata(descriptor.dup().detachFd(), false)
-                        metadata?.propertyMap?.let { ReplayGain.gainDb(it, album = mode == 2) } ?: 0f
-                    } ?: 0f
-                }.getOrDefault(0f)
+            val (parsedTags, cachedEntity) = withContext(Dispatchers.IO) {
+                val dao = PodcastyDatabase.getInstance(applicationContext).dao()
+                val cached = dao.getAudioLoudnessByEpisodeId(mediaId)
+                    ?: (if (uriStr.isNotBlank()) dao.getAudioLoudnessBySourceUri(uriStr) else null)
+                val tags = if (localFile && uri != null) {
+                    if (cached != null && (cached.replayGainTrackDb != null || cached.replayGainAlbumDb != null)) {
+                        com.podcasty.app.audio.ParsedReplayGainTags(
+                            trackGainDb = cached.replayGainTrackDb,
+                            albumGainDb = cached.replayGainAlbumDb,
+                            trackPeakLinear = cached.replayGainTrackPeak,
+                            albumPeakLinear = cached.replayGainAlbumPeak,
+                        )
+                    } else {
+                        runCatching {
+                            contentResolver.openFileDescriptor(uri, "r")?.use { descriptor ->
+                                val metadata = TagLib.getMetadata(descriptor.dup().detachFd(), false)
+                                metadata?.propertyMap?.let { ReplayGain.parseTags(it) }
+                            }
+                        }.getOrNull()
+                    }
+                } else {
+                    null
+                }
+                if (tags != null && tags.hasAnyGain && (cached == null || cached.replayGainTrackDb == null)) {
+                    runCatching {
+                        dao.upsertAudioLoudness(
+                            com.podcasty.app.database.AudioLoudnessEntity(
+                                episodeId = mediaId,
+                                sourceUri = uriStr,
+                                lastModifiedMs = cached?.lastModifiedMs ?: 0L,
+                                replayGainTrackDb = tags.trackGainDb,
+                                replayGainAlbumDb = tags.albumGainDb,
+                                replayGainTrackPeak = tags.trackPeakLinear,
+                                replayGainAlbumPeak = tags.albumPeakLinear,
+                                integratedLufs = cached?.integratedLufs,
+                                truePeakLinear = cached?.truePeakLinear,
+                                analyzedAt = System.currentTimeMillis(),
+                            ),
+                        )
+                    }
+                }
+                tags to cached
             }
-            if (exoPlayer?.currentMediaItem?.mediaId == item.mediaId && replayGainMode == mode) {
-                sharedAudioEffectsEngine.setReplayGain(gain)
+            activeMeterTags = parsedTags
+
+            // If no cached loudness exists yet, check if the real-time EBU R128 meter already has a reading
+            val liveMeasured = sharedAudioDspProcessor.getMeasuredLoudnessSnapshot()
+            val effectiveCached = if (cachedEntity?.integratedLufs == null && liveMeasured != null) {
+                com.podcasty.app.database.AudioLoudnessEntity(
+                    episodeId = mediaId,
+                    sourceUri = uriStr,
+                    integratedLufs = liveMeasured.first,
+                    truePeakLinear = liveMeasured.second,
+                    analyzedAt = System.currentTimeMillis(),
+                )
+            } else {
+                cachedEntity
+            }
+
+            val decision = ReplayGain.resolveUnifiedNormalization(
+                normalizationEnabled = normEnabledSnap,
+                replayGainMode = rgModeSnap,
+                loudnessNormalizationEnabled = loudnessNormSnap,
+                isPodcastContent = isPodcast,
+                isSequentialAlbumPlayback = isSequentialAlbum,
+                isShuffle = isShuffle,
+                targetMusicLufs = targetMusicSnap,
+                targetPodcastLufs = targetPodcastSnap,
+                truePeakCeilingDb = ceilingSnap,
+                preventClipping = preventClipSnap,
+                preampDb = preampSnap,
+                maxGainDb = maxGainSnap,
+                tags = parsedTags,
+                cachedLoudness = effectiveCached,
+            )
+
+            if (exoPlayer?.currentMediaItem?.mediaId == mediaId) {
+                sharedAudioEffectsEngine.applyUnifiedNormalization(decision)
+                // If track has no ReplayGain tags and no cached EBU R128 loudness yet, converge smoothly
+                // once 3 seconds of K-weighted audio have been metered in real time
+                if (decision.sourceType == com.podcasty.app.audio.NormalizationSourceType.None &&
+                    normEnabledSnap && loudnessNormSnap
+                ) {
+                    delay(3_200L)
+                    if (exoPlayer?.currentMediaItem?.mediaId == mediaId && exoPlayer?.isPlaying == true) {
+                        val converged = sharedAudioDspProcessor.getMeasuredLoudnessSnapshot()
+                        if (converged != null) {
+                            flushMeasuredLoudnessToCacheIfReady()
+                            val liveEntity = com.podcasty.app.database.AudioLoudnessEntity(
+                                episodeId = mediaId,
+                                sourceUri = uriStr,
+                                integratedLufs = converged.first,
+                                truePeakLinear = converged.second,
+                                analyzedAt = System.currentTimeMillis(),
+                            )
+                            val updatedDecision = ReplayGain.resolveUnifiedNormalization(
+                                normalizationEnabled = normEnabledSnap,
+                                replayGainMode = rgModeSnap,
+                                loudnessNormalizationEnabled = loudnessNormSnap,
+                                isPodcastContent = isPodcast,
+                                isSequentialAlbumPlayback = isSequentialAlbum,
+                                isShuffle = isShuffle,
+                                targetMusicLufs = targetMusicSnap,
+                                targetPodcastLufs = targetPodcastSnap,
+                                truePeakCeilingDb = ceilingSnap,
+                                preventClipping = preventClipSnap,
+                                preampDb = preampSnap,
+                                maxGainDb = maxGainSnap,
+                                tags = parsedTags,
+                                cachedLoudness = liveEntity,
+                            )
+                            sharedAudioEffectsEngine.applyUnifiedNormalization(updatedDecision)
+                        }
+                    }
+                }
             }
         }
     }
@@ -392,6 +582,9 @@ class PodcastPlaybackService : MediaSessionService() {
                     if (player.audioSessionId > 0) {
                         sharedAudioEffectsEngine.attachToAudioSession(player.audioSessionId)
                     }
+                    refreshReplayGain()
+                } else {
+                    flushMeasuredLoudnessToCacheIfReady()
                 }
             }
 
@@ -418,8 +611,23 @@ class PodcastPlaybackService : MediaSessionService() {
                         (0 until group.length).firstOrNull { group.isTrackSelected(it) }?.let { group.getTrackFormat(it) }
                     }
                 val sinkFormat = sharedAudioDspProcessor.lastConfiguredFormat
+                val decoderName = player.audioDecoderCounters?.let {
+                    when {
+                        audioFormat?.sampleMimeType?.contains("flac", ignoreCase = true) == true ||
+                            audioFormat?.sampleMimeType?.contains("opus", ignoreCase = true) == true ||
+                            audioFormat?.sampleMimeType?.contains("vorbis", ignoreCase = true) == true ||
+                            audioFormat?.sampleMimeType?.contains("alac", ignoreCase = true) == true ->
+                            "Media3 / FFmpeg Software Decoder"
+                        else -> "MediaCodec Hardware Decoder"
+                    }
+                }
+                val bitrateKbps = ((audioFormat?.averageBitrate ?: audioFormat?.bitrate ?: 0).takeIf { it > 0 } ?: 0) / 1000
                 sharedAudioEffectsEngine.updateTrackAudioDiagnostics(
                     codecMimeType = audioFormat?.sampleMimeType ?: audioFormat?.containerMimeType,
+                    containerMimeType = audioFormat?.containerMimeType,
+                    decoderName = decoderName,
+                    bitrateKbps = bitrateKbps,
+                    sourceSampleRateHz = audioFormat?.sampleRate ?: 0,
                     sampleRateHz = sinkFormat.sampleRate.takeIf { it > 0 } ?: (audioFormat?.sampleRate ?: 0),
                     channelCount = sinkFormat.channelCount.takeIf { it > 0 } ?: (audioFormat?.channelCount ?: 0),
                     pcmEncoding = sinkFormat.encoding.takeIf { it != C.ENCODING_INVALID } ?: (audioFormat?.pcmEncoding ?: 0),
@@ -430,8 +638,25 @@ class PodcastPlaybackService : MediaSessionService() {
 
         serviceScope.launch {
             preferences.settings.collect { settings ->
-                if (replayGainMode != settings.replayGainMode) {
-                    replayGainMode = settings.replayGainMode
+                val normChanged = normalizationEnabled != settings.normalizationEnabled ||
+                    replayGainMode != settings.replayGainMode ||
+                    loudnessNormalizationEnabled != settings.loudnessNormalizationEnabled ||
+                    targetLoudnessLufs != settings.targetLoudnessLufs ||
+                    targetPodcastLoudnessLufs != settings.targetPodcastLoudnessLufs ||
+                    truePeakCeilingDb != settings.truePeakCeilingDb ||
+                    normalizationPreventClipping != settings.normalizationPreventClipping ||
+                    normalizationPreampDb != settings.normalizationPreampDb ||
+                    normalizationMaxGainDb != settings.normalizationMaxGainDb
+                normalizationEnabled = settings.normalizationEnabled
+                replayGainMode = settings.replayGainMode
+                loudnessNormalizationEnabled = settings.loudnessNormalizationEnabled
+                targetLoudnessLufs = settings.targetLoudnessLufs
+                targetPodcastLoudnessLufs = settings.targetPodcastLoudnessLufs
+                truePeakCeilingDb = settings.truePeakCeilingDb
+                normalizationPreventClipping = settings.normalizationPreventClipping
+                normalizationPreampDb = settings.normalizationPreampDb
+                normalizationMaxGainDb = settings.normalizationMaxGainDb
+                if (normChanged) {
                     refreshReplayGain()
                 }
                 shakeSensitivity = settings.shakeSkipSensitivity
@@ -741,6 +966,9 @@ class PodcastPlaybackService : MediaSessionService() {
         const val ExtraFileName = "file_name"
         const val ExtraYouTubeStream = "youtube_stream"
         const val ExtraStreamMimeType = "stream_mime_type"
+        const val ExtraIsPodcastContent = "is_podcast_content"
+        const val ExtraIsSequentialAlbum = "is_sequential_album"
+        const val ExtraIsShuffleActive = "is_shuffle_active"
 
         private const val YouTubeBrowserUserAgent =
             "Mozilla/5.0 (Linux; Android 14) AppleWebKit/537.36 " +

@@ -27,6 +27,7 @@ import androidx.compose.runtime.remember
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
+import androidx.compose.ui.platform.LocalUriHandler
 import androidx.compose.ui.res.painterResource
 import androidx.compose.ui.res.stringResource
 import androidx.compose.ui.text.font.FontWeight
@@ -117,6 +118,9 @@ fun MusicLibrarySettingsScreen(
     onExportPlaylists: () -> Unit = {},
     onRestorePlaylists: () -> Unit = {},
     onFindDuplicates: () -> Unit = {},
+    onRepairMissingArtwork: () -> Unit = {},
+    onOnlineArtworkRepairChanged: (Boolean) -> Unit = {},
+    onPreferWifiForArtworkChanged: (Boolean) -> Unit = {},
     modifier: Modifier = Modifier,
 ) {
     val colors = LocalPodcastyColors.current
@@ -266,11 +270,37 @@ fun MusicLibrarySettingsScreen(
 
         ActionList(
             items = listOf(
+                ActionListItem(
+                    labelText = "Repair Missing & Corrupted Artwork",
+                    leadingSymbol = MaterialSymbols.Refresh,
+                    onClick = { if (!scanState.isScanning) onRepairMissingArtwork() },
+                ),
+                ActionListItem(
+                    labelText = "Online Artwork Lookup (MusicBrainz / iTunes)",
+                    trailingContent = {
+                        Switch(
+                            checked = settings.onlineArtworkRepairEnabled,
+                            onCheckedChange = onOnlineArtworkRepairChanged,
+                        )
+                    },
+                    onClick = { onOnlineArtworkRepairChanged(!settings.onlineArtworkRepairEnabled) },
+                ),
+                ActionListItem(
+                    labelText = "Prefer Wi-Fi for Online Artwork Downloads",
+                    trailingContent = {
+                        Switch(
+                            checked = settings.preferWifiForArtworkDownloads,
+                            onCheckedChange = onPreferWifiForArtworkChanged,
+                        )
+                    },
+                    onClick = { onPreferWifiForArtworkChanged(!settings.preferWifiForArtworkDownloads) },
+                ),
                 ActionListItem(labelRes = R.string.music_find_duplicates, leadingSymbol = MaterialSymbols.Search, onClick = onFindDuplicates),
                 ActionListItem(labelRes = R.string.playlist_backup_export, leadingSymbol = MaterialSymbols.Download, onClick = onExportPlaylists),
                 ActionListItem(labelRes = R.string.playlist_backup_restore, leadingSymbol = MaterialSymbols.Refresh, onClick = onRestorePlaylists),
             ),
             containerStyle = ActionListContainerStyle.Card,
+            dividerStyle = ActionListDividerStyle.FullWidth,
         )
         TextHelper(text = stringResource(R.string.music_library_saf_helper))
     }
@@ -597,6 +627,21 @@ fun AppearanceScreen(
     onThemeModeSelected: (ThemeMode) -> Unit,
     reduceTransparency: Boolean,
     onReduceTransparencyChanged: (Boolean) -> Unit,
+    animatedArtworkEnabled: Boolean = true,
+    onAnimatedArtworkChanged: (Boolean) -> Unit = {},
+    livingArtworkBackground: Boolean = true,
+    onLivingArtworkChanged: (Boolean) -> Unit = {},
+    playerBackgroundMode: String = "immersive_blur",
+    onPlayerBackgroundModeChanged: (String) -> Unit = {},
+    backgroundBlurIntensity: Float = 1.0f,
+    onBackgroundBlurIntensityChanged: (Float) -> Unit = {},
+    backgroundBrightness: Float = 1.0f,
+    onBackgroundBrightnessChanged: (Float) -> Unit = {},
+    backgroundMotionIntensity: Float = 1.0f,
+    onBackgroundMotionIntensityChanged: (Float) -> Unit = {},
+    backgroundSaturation: Float = 1.15f,
+    onBackgroundSaturationChanged: (Float) -> Unit = {},
+    onResetBackgroundAppearance: () -> Unit = {},
     hazeState: HazeState?,
     modifier: Modifier = Modifier,
 ) {
@@ -615,6 +660,16 @@ fun AppearanceScreen(
                 hazeState = hazeState,
             )
             ActionListDivider(style = ActionListDividerStyle.FullWidth)
+            Selection(
+                labelText = "Player Background Mode",
+                options = com.podcasty.app.features.player.PlayerBackgroundMode.entries.map { mode ->
+                    SelectionOption(mode.id, label = mode.displayName)
+                },
+                selectedValue = com.podcasty.app.features.player.PlayerBackgroundMode.fromId(playerBackgroundMode).id,
+                onValueSelected = onPlayerBackgroundModeChanged,
+                hazeState = hazeState,
+            )
+            ActionListDivider(style = ActionListDividerStyle.FullWidth)
             ActionList(
                 items = listOf(
                     ActionListItem(
@@ -624,10 +679,67 @@ fun AppearanceScreen(
                         },
                         onClick = { onReduceTransparencyChanged(!reduceTransparency) },
                     ),
+                    ActionListItem(
+                        labelText = "Animated Album Artwork",
+                        trailingContent = {
+                            Switch(checked = animatedArtworkEnabled, onCheckedChange = onAnimatedArtworkChanged)
+                        },
+                        onClick = { onAnimatedArtworkChanged(!animatedArtworkEnabled) },
+                    ),
+                    ActionListItem(
+                        labelText = "Dynamic Album Background",
+                        trailingContent = {
+                            Switch(checked = livingArtworkBackground, onCheckedChange = onLivingArtworkChanged)
+                        },
+                        onClick = { onLivingArtworkChanged(!livingArtworkBackground) },
+                    ),
+                ),
+                containerStyle = ActionListContainerStyle.Plain,
+                dividerStyle = ActionListDividerStyle.FullWidth,
+            )
+            ActionListDivider(style = ActionListDividerStyle.FullWidth)
+            com.podcasty.app.features.player.LabeledSliderRow(
+                label = "Background Blur",
+                valueText = "${(backgroundBlurIntensity * 100).toInt()}%",
+                fraction = ((backgroundBlurIntensity - 0.3f) / 1.5f).coerceIn(0f, 1f),
+                onFractionChange = { f -> onBackgroundBlurIntensityChanged(0.3f + f * 1.5f) },
+            )
+            ActionListDivider(style = ActionListDividerStyle.FullWidth)
+            com.podcasty.app.features.player.LabeledSliderRow(
+                label = "Background Brightness",
+                valueText = "${(backgroundBrightness * 100).toInt()}%",
+                fraction = ((backgroundBrightness - 0.5f) / 1.0f).coerceIn(0f, 1f),
+                onFractionChange = { f -> onBackgroundBrightnessChanged(0.5f + f * 1.0f) },
+            )
+            ActionListDivider(style = ActionListDividerStyle.FullWidth)
+            com.podcasty.app.features.player.LabeledSliderRow(
+                label = "Motion Intensity",
+                valueText = "${(backgroundMotionIntensity * 100).toInt()}%",
+                fraction = (backgroundMotionIntensity / 1.8f).coerceIn(0f, 1f),
+                onFractionChange = { f -> onBackgroundMotionIntensityChanged(f * 1.8f) },
+            )
+            ActionListDivider(style = ActionListDividerStyle.FullWidth)
+            com.podcasty.app.features.player.LabeledSliderRow(
+                label = "Background Saturation",
+                valueText = "${(backgroundSaturation * 100).toInt()}%",
+                fraction = ((backgroundSaturation - 0.5f) / 1.3f).coerceIn(0f, 1f),
+                onFractionChange = { f -> onBackgroundSaturationChanged(0.5f + f * 1.3f) },
+            )
+            ActionListDivider(style = ActionListDividerStyle.FullWidth)
+            ActionList(
+                items = listOf(
+                    ActionListItem(
+                        labelText = "Reset Background Appearance",
+                        leadingSymbol = MaterialSymbols.Refresh,
+                        onClick = onResetBackgroundAppearance,
+                    ),
                 ),
                 containerStyle = ActionListContainerStyle.Plain,
             )
         }
+        TextHelper(
+            text = "Animated Album Artwork renders Animated WebP, Animated GIF, silent looping motion covers, and subtle ambient artwork motion while playing in the foreground, automatically pausing on battery saver or when hidden.",
+        )
     }
 }
 
@@ -648,10 +760,18 @@ fun PlaybackSettingsScreen(
     onOptionalHomeCategoryChanged: (String) -> Unit = {},
     onShakeSkipSensitivityChanged: (Int) -> Unit = {},
     onReplayGainModeChanged: (Int) -> Unit = {},
+    onNormalizationEnabledChanged: (Boolean) -> Unit = {},
+    onLoudnessNormalizationEnabledChanged: (Boolean) -> Unit = {},
+    onTargetLoudnessLufsChanged: (Float) -> Unit = {},
+    onNormalizationPreventClippingChanged: (Boolean) -> Unit = {},
+    onVoiceEnhancementEnabledChanged: (Boolean) -> Unit = {},
+    onVoiceEnhancementAutoForPodcastsChanged: (Boolean) -> Unit = {},
+    onVoiceEnhancementPresetSelected: (String) -> Unit = {},
     onPlayerSecondaryControlsChanged: (List<String>) -> Unit = {},
     onShowSpeedBadgeChanged: (Boolean) -> Unit,
     onKeepScreenOnChanged: (Boolean) -> Unit,
     onLivingArtworkChanged: (Boolean) -> Unit,
+    onAudioProcessingModeChanged: (String) -> Unit = {},
     modifier: Modifier = Modifier,
 ) {
     var showControlEditor by remember { mutableStateOf(false) }
@@ -713,10 +833,119 @@ fun PlaybackSettingsScreen(
         )
         PodcastyCard {
             Selection(
+                labelText = "Audio Processing Mode",
+                options = com.podcasty.app.audio.AudioProcessingMode.entries.map { mode ->
+                    SelectionOption(mode.id, label = mode.displayName)
+                },
+                selectedValue = com.podcasty.app.audio.AudioProcessingMode.fromId(settings.audioProcessingMode).id,
+                onValueSelected = onAudioProcessingModeChanged,
+                hazeState = hazeState,
+            )
+            ActionListDivider(style = ActionListDividerStyle.FullWidth)
+            ActionList(
+                items = listOf(
+                    ActionListItem(
+                        labelText = "Volume Normalization",
+                        trailingContent = {
+                            Switch(
+                                checked = settings.normalizationEnabled,
+                                onCheckedChange = onNormalizationEnabledChanged,
+                            )
+                        },
+                        onClick = { onNormalizationEnabledChanged(!settings.normalizationEnabled) },
+                    ),
+                ),
+                containerStyle = ActionListContainerStyle.Plain,
+            )
+            ActionListDivider(style = ActionListDividerStyle.FullWidth)
+            Selection(
                 labelRes = R.string.playback_replaygain,
-                options = listOf(SelectionOption(0, label = "Off"), SelectionOption(1, label = "Track gain"), SelectionOption(2, label = "Album gain")),
+                options = listOf(
+                    SelectionOption(0, label = "Off"),
+                    SelectionOption(1, label = "Track gain"),
+                    SelectionOption(2, label = "Album gain"),
+                    SelectionOption(3, label = "Smart (Auto)"),
+                ),
                 selectedValue = settings.replayGainMode,
                 onValueSelected = onReplayGainModeChanged, hazeState = hazeState,
+            )
+            ActionListDivider(style = ActionListDividerStyle.FullWidth)
+            ActionList(
+                items = listOf(
+                    ActionListItem(
+                        labelText = "EBU R128 Loudness Normalization",
+                        trailingContent = {
+                            Switch(
+                                checked = settings.loudnessNormalizationEnabled,
+                                onCheckedChange = onLoudnessNormalizationEnabledChanged,
+                            )
+                        },
+                        onClick = { onLoudnessNormalizationEnabledChanged(!settings.loudnessNormalizationEnabled) },
+                    ),
+                    ActionListItem(
+                        labelText = "Prevent Clipping (-1.0 dBTP True Peak)",
+                        trailingContent = {
+                            Switch(
+                                checked = settings.normalizationPreventClipping,
+                                onCheckedChange = onNormalizationPreventClippingChanged,
+                            )
+                        },
+                        onClick = { onNormalizationPreventClippingChanged(!settings.normalizationPreventClipping) },
+                    ),
+                ),
+                containerStyle = ActionListContainerStyle.Plain,
+                dividerStyle = ActionListDividerStyle.FullWidth,
+            )
+            ActionListDivider(style = ActionListDividerStyle.FullWidth)
+            Selection(
+                labelText = "Target Loudness",
+                options = listOf(
+                    SelectionOption(-18.0f, label = "-18 LUFS (Audiophile / ReplayGain)"),
+                    SelectionOption(-16.0f, label = "-16 LUFS (Apple / Podcast)"),
+                    SelectionOption(-14.0f, label = "-14 LUFS (Streaming Standard)"),
+                    SelectionOption(-12.0f, label = "-12 LUFS (Loud Environment)"),
+                ),
+                selectedValue = listOf(-18.0f, -16.0f, -14.0f, -12.0f).minByOrNull { abs(it - settings.targetLoudnessLufs) } ?: -14.0f,
+                onValueSelected = onTargetLoudnessLufsChanged,
+                hazeState = hazeState,
+            )
+            ActionListDivider(style = ActionListDividerStyle.FullWidth)
+            ActionList(
+                items = listOf(
+                    ActionListItem(
+                        labelText = "Voice Enhancement",
+                        trailingContent = {
+                            Switch(
+                                checked = settings.voiceEnhancementEnabled,
+                                onCheckedChange = onVoiceEnhancementEnabledChanged,
+                            )
+                        },
+                        onClick = { onVoiceEnhancementEnabledChanged(!settings.voiceEnhancementEnabled) },
+                    ),
+                    ActionListItem(
+                        labelText = "Auto-Activate Voice Enhancement for Podcasts",
+                        trailingContent = {
+                            Switch(
+                                checked = settings.voiceEnhancementAutoForPodcasts,
+                                onCheckedChange = onVoiceEnhancementAutoForPodcastsChanged,
+                            )
+                        },
+                        onClick = { onVoiceEnhancementAutoForPodcastsChanged(!settings.voiceEnhancementAutoForPodcasts) },
+                    ),
+                ),
+                containerStyle = ActionListContainerStyle.Plain,
+                dividerStyle = ActionListDividerStyle.FullWidth,
+            )
+            ActionListDivider(style = ActionListDividerStyle.FullWidth)
+            Selection(
+                labelText = "Voice Enhancement Preset",
+                options = com.podcasty.app.audio.BuiltInVoiceEnhancementPresets.all.map { preset ->
+                    SelectionOption(preset.id, label = preset.name)
+                },
+                selectedValue = com.podcasty.app.audio.BuiltInVoiceEnhancementPresets.findById(settings.voiceEnhancementPresetId)?.id
+                    ?: com.podcasty.app.audio.BuiltInVoiceEnhancementPresets.ClearSpeechId,
+                onValueSelected = onVoiceEnhancementPresetSelected,
+                hazeState = hazeState,
             )
             ActionListDivider(style = ActionListDividerStyle.FullWidth)
             Selection(
@@ -956,6 +1185,21 @@ fun AboutScreen(
     modifier: Modifier = Modifier,
 ) {
     val colors = LocalPodcastyColors.current
+    val uriHandler = LocalUriHandler.current
+
+    fun openExternalLink(url: String) {
+        runCatching { uriHandler.openUri(url) }
+    }
+
+    val socialLinks = remember {
+        listOf(
+            Triple(R.string.about_social_linkedin, "in/anantharasa-rathursikan", "https://www.linkedin.com/in/anantharasa-rathursikan-178591392/"),
+            Triple(R.string.about_social_instagram, "@imleorathu", "https://www.instagram.com/imleorathu/"),
+            Triple(R.string.about_social_facebook, "@leo.rathu", "https://www.facebook.com/leo.rathu"),
+            Triple(R.string.about_social_github, "imleorathu", "https://github.com/imleorathu"),
+        )
+    }
+
     Column(modifier = modifier, verticalArrangement = Arrangement.spacedBy(12.dp)) {
         HeroCard(
             title = stringResource(R.string.app_name),
@@ -980,6 +1224,18 @@ fun AboutScreen(
                     },
                 ),
                 ActionListItem(
+                    labelRes = R.string.about_author,
+                    trailingContent = {
+                        Text(
+                            text = stringResource(R.string.about_author_value),
+                            style = MaterialTheme.typography.bodyLarge,
+                            color = colors.textMuted,
+                            maxLines = 1,
+                            overflow = TextOverflow.Ellipsis,
+                        )
+                    },
+                ),
+                ActionListItem(
                     labelRes = R.string.about_license,
                     trailingContent = {
                         Text(
@@ -994,15 +1250,43 @@ fun AboutScreen(
             dividerStyle = ActionListDividerStyle.FullWidth,
         )
         LabeledCard(
-            label = stringResource(R.string.about_attribution_label),
+            label = stringResource(R.string.about_social_links),
             modifier = Modifier.padding(top = 8.dp),
         ) {
-            Text(
-                text = stringResource(R.string.about_attribution_body),
-                style = MaterialTheme.typography.bodyMedium,
-                color = colors.textMuted,
-                modifier = Modifier.padding(16.dp),
+            ActionList(
+                items = socialLinks.map { (labelRes, handle, url) ->
+                    ActionListItem(
+                        labelRes = labelRes,
+                        trailingContent = {
+                            Row(
+                                verticalAlignment = Alignment.CenterVertically,
+                                horizontalArrangement = Arrangement.spacedBy(6.dp),
+                            ) {
+                                Text(
+                                    text = handle,
+                                    style = MaterialTheme.typography.bodyMedium,
+                                    color = colors.textMuted,
+                                    maxLines = 1,
+                                    overflow = TextOverflow.Ellipsis,
+                                )
+                                MaterialSymbol(
+                                    symbol = MaterialSymbols.ChevronRight,
+                                    contentDescription = null,
+                                    size = 20.dp,
+                                    tint = colors.textMuted,
+                                )
+                            }
+                        },
+                        onClick = { openExternalLink(url) },
+                    )
+                },
+                containerStyle = ActionListContainerStyle.Plain,
+                dividerStyle = ActionListDividerStyle.FullWidth,
             )
         }
+        TextHelper(
+            text = stringResource(R.string.about_copyright_value),
+            modifier = Modifier.padding(top = 4.dp),
+        )
     }
 }

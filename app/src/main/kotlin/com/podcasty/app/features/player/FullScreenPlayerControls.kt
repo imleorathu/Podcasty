@@ -77,6 +77,8 @@ import com.podcasty.app.domain.PlaybackQueueSnapshot
 import com.podcasty.app.domain.RepeatMode
 import com.podcasty.app.domain.SleepTimerPreset
 import com.podcasty.app.domain.SleepTimerState
+import com.podcasty.app.highlights.AbRepeatState
+import com.podcasty.app.highlights.formatMillisecondTimestamp
 import com.podcasty.app.ui.components.AnimatedPlayPauseSymbol
 import com.podcasty.app.ui.components.AnimatedSkipSymbol
 import com.podcasty.app.ui.components.MaterialSymbol
@@ -149,6 +151,9 @@ internal fun FullScreenPlayerControls(
     onOpenSpeedSheet: () -> Unit,
     onOpenSleepTimerSheet: () -> Unit,
     onOpenMediaOutputSwitcher: () -> Unit,
+    bookmarkPositionsMs: List<Long> = emptyList(),
+    abRepeatState: AbRepeatState = AbRepeatState(),
+    onOpenAbRepeatSheet: () -> Unit = {},
     secondaryControls: List<String> = DefaultPlayerSecondaryControls,
     modifier: Modifier = Modifier,
 ) {
@@ -197,6 +202,9 @@ internal fun FullScreenPlayerControls(
                 playbackSpeed = playbackSpeed,
                 showSpeedBadge = showSpeedBadge,
                 isPreparing = isPreparing,
+                bookmarkPositionsMs = bookmarkPositionsMs,
+                abRepeatState = abRepeatState,
+                onOpenAbRepeatSheet = onOpenAbRepeatSheet,
                 onSeekRequested = onSeekRequested,
                 onSeekConfirmed = onSeekConfirmed,
                 onOpenSpeedSheet = onOpenSpeedSheet,
@@ -280,6 +288,9 @@ internal fun FullScreenSeekControls(
     onSeekRequested: (Long) -> Unit,
     onSeekConfirmed: () -> Unit,
     onOpenSpeedSheet: () -> Unit,
+    bookmarkPositionsMs: List<Long> = emptyList(),
+    abRepeatState: AbRepeatState = AbRepeatState(),
+    onOpenAbRepeatSheet: () -> Unit = {},
 ) {
     val livePositionMs = if (playbackPositionFlow != null) {
         playbackPositionFlow.collectAsStateWithLifecycle().value
@@ -362,6 +373,31 @@ internal fun FullScreenSeekControls(
     val elapsedText = remember(elapsedSec) { formatPlaybackTime(elapsedSec * 1_000L) }
     val remainingText = remember(elapsedSec, totalSec) { formatRemainingTime(elapsedSec * 1_000L, totalSec * 1_000L) }
 
+    val markerFractions = remember(bookmarkPositionsMs, totalMs) {
+        if (totalMs <= 0L || bookmarkPositionsMs.isEmpty()) {
+            emptyList()
+        } else {
+            bookmarkPositionsMs.map { pos -> (pos.toFloat() / totalMs.toFloat()).coerceIn(0f, 1f) }
+        }
+    }
+    val loopStartFraction = remember(abRepeatState.pointAMs, abRepeatState.episodeId, episodeId, totalMs) {
+        val a = abRepeatState.pointAMs
+        if (totalMs > 0L && a != null && abRepeatState.episodeId == episodeId) {
+            (a.toFloat() / totalMs.toFloat()).coerceIn(0f, 1f)
+        } else {
+            null
+        }
+    }
+    val loopEndFraction = remember(abRepeatState.pointBMs, abRepeatState.episodeId, episodeId, totalMs) {
+        val b = abRepeatState.pointBMs
+        if (totalMs > 0L && b != null && abRepeatState.episodeId == episodeId) {
+            (b.toFloat() / totalMs.toFloat()).coerceIn(0f, 1f)
+        } else {
+            null
+        }
+    }
+    val showAbBadge = abRepeatState.episodeId == episodeId && (abRepeatState.isActiveLoop || abRepeatState.pointAMs != null)
+
     Column {
         PodcastyTrackSlider(
             value = sliderFraction,
@@ -376,6 +412,9 @@ internal fun FullScreenSeekControls(
             enabled = totalMs > 0L && !isPreparing,
             onInteractionChange = { interacting -> seekInteracting = interacting },
             trackHeight = 7.dp,
+            markerFractions = markerFractions,
+            loopStartFraction = loopStartFraction,
+            loopEndFraction = loopEndFraction,
             modifier = Modifier.excludeFullScreenSwipe().semantics { contentDescription = seekLabel },
         )
         Box(Modifier.fillMaxWidth()) {
@@ -388,44 +427,86 @@ internal fun FullScreenSeekControls(
                     .offset(x = -seekOffset, y = (-12).dp + seekOffset)
                     .semantics { testTag = FullScreenPlayerElapsedTimeTestTag },
             )
-            // Centered Airmedy-style badge pill repurposed as an interactive Playback Speed control
-            Box(
+            // Centered Airmedy-style badge pill repurposed as an interactive Playback Speed & A-B Repeat control
+            Row(
                 modifier = Modifier
                     .align(Alignment.Center)
-                    .offset(y = (-12).dp + seekOffset)
-                    .alpha(if (showSpeedBadge) 1f else 0f)
-                    .then(
-                        if (showSpeedBadge) {
-                            Modifier.excludeFullScreenSwipe().clickable(
+                    .offset(y = (-12).dp + seekOffset),
+                horizontalArrangement = Arrangement.spacedBy(6.dp),
+                verticalAlignment = Alignment.CenterVertically,
+            ) {
+                if (showSpeedBadge) {
+                    Box(
+                        modifier = Modifier
+                            .excludeFullScreenSwipe()
+                            .clickable(
                                 role = Role.Button,
                                 interactionSource = remember { MutableInteractionSource() },
                                 indication = null,
                                 onClick = onOpenSpeedSheet,
-                            ).semantics {
-                                testTag = FullScreenPlayerSpeedBadgeTestTag
-                            }
-                        } else {
-                            Modifier.clearAndSetSemantics {}
-                        },
-                    )
-                    .padding(horizontal = 12.dp, vertical = 6.dp),
-                contentAlignment = Alignment.Center,
-            ) {
-                Row(
-                    verticalAlignment = Alignment.CenterVertically,
-                    horizontalArrangement = Arrangement.spacedBy(3.dp),
-                    modifier = Modifier
-                        .graphicsLayer { scaleX = seekScaleX; scaleY = seekScaleY }
-                        .clip(RoundedCornerShape(6.dp))
-                        .background(fullScreenSecondaryControlBackground(colors))
-                        .padding(horizontal = 8.dp, vertical = 3.dp),
-                ) {
-                    MaterialSymbol(MaterialSymbols.Speed, null, size = 12.dp, tint = colors.foregroundSubtle)
-                    Text(
-                        text = formatSpeedLabel(playbackSpeed),
-                        color = colors.foregroundSubtle,
-                        style = MaterialTheme.typography.labelSmall.copy(fontWeight = FontWeight.Medium),
-                    )
+                            )
+                            .semantics { testTag = FullScreenPlayerSpeedBadgeTestTag }
+                            .padding(horizontal = 4.dp, vertical = 6.dp),
+                        contentAlignment = Alignment.Center,
+                    ) {
+                        Row(
+                            verticalAlignment = Alignment.CenterVertically,
+                            horizontalArrangement = Arrangement.spacedBy(3.dp),
+                            modifier = Modifier
+                                .graphicsLayer { scaleX = seekScaleX; scaleY = seekScaleY }
+                                .clip(RoundedCornerShape(6.dp))
+                                .background(fullScreenSecondaryControlBackground(colors))
+                                .padding(horizontal = 8.dp, vertical = 3.dp),
+                        ) {
+                            MaterialSymbol(MaterialSymbols.Speed, null, size = 12.dp, tint = colors.foregroundSubtle)
+                            Text(
+                                text = formatSpeedLabel(playbackSpeed),
+                                color = colors.foregroundSubtle,
+                                style = MaterialTheme.typography.labelSmall.copy(fontWeight = FontWeight.Medium),
+                            )
+                        }
+                    }
+                }
+                if (showAbBadge) {
+                    val abText = when {
+                        abRepeatState.isActiveLoop -> {
+                            val aStr = formatMillisecondTimestamp(abRepeatState.pointAMs ?: 0L)
+                            val bStr = formatMillisecondTimestamp(abRepeatState.pointBMs ?: 0L)
+                            "A–B $aStr–$bStr (#${abRepeatState.completedRepetitions + 1})"
+                        }
+                        abRepeatState.pointAMs != null ->
+                            "A: ${formatMillisecondTimestamp(abRepeatState.pointAMs)} · Set B"
+                        else -> "A–B"
+                    }
+                    Box(
+                        modifier = Modifier
+                            .excludeFullScreenSwipe()
+                            .clickable(
+                                role = Role.Button,
+                                interactionSource = remember { MutableInteractionSource() },
+                                indication = null,
+                                onClick = onOpenAbRepeatSheet,
+                            )
+                            .padding(horizontal = 4.dp, vertical = 6.dp),
+                        contentAlignment = Alignment.Center,
+                    ) {
+                        Row(
+                            verticalAlignment = Alignment.CenterVertically,
+                            horizontalArrangement = Arrangement.spacedBy(4.dp),
+                            modifier = Modifier
+                                .graphicsLayer { scaleX = seekScaleX; scaleY = seekScaleY }
+                                .clip(RoundedCornerShape(6.dp))
+                                .background(colors.accentAmber.copy(alpha = 0.24f))
+                                .padding(horizontal = 8.dp, vertical = 3.dp),
+                        ) {
+                            MaterialSymbol(MaterialSymbols.Repeat, null, size = 12.dp, tint = colors.accentAmber)
+                            Text(
+                                text = abText,
+                                color = colors.onPrimary,
+                                style = MaterialTheme.typography.labelSmall.copy(fontWeight = FontWeight.SemiBold),
+                            )
+                        }
+                    }
                 }
             }
             Text(

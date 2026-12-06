@@ -278,6 +278,8 @@ data class MusicQueueEntity(
     val currentPositionMs: Long = 0L,
     val createdAt: Long,
     val updatedAt: Long,
+    val queueDomain: String = "MUSIC",
+    val playbackSpeed: Float = 1.0f,
 )
 
 @Entity(
@@ -422,3 +424,221 @@ data class EqualizerPresetEntity(
     val createdAt: Long,
     val updatedAt: Long,
 )
+
+@Entity(
+    tableName = "media_bookmarks",
+    indices = [
+        Index(value = ["episodeId", "positionMs"]),
+        Index(value = ["mediaSignature"]),
+        Index(value = ["createdAt"]),
+    ],
+)
+data class MediaBookmarkEntity(
+    @PrimaryKey val id: String,
+    val episodeId: String,
+    val mediaSignature: String,
+    val positionMs: Long,
+    val endPositionMs: Long? = null,
+    val title: String,
+    val description: String = "",
+    val tagsCsv: String = "",
+    val colorHex: String = "#E11D48",
+    val episodeTitle: String = "",
+    val podcastTitle: String = "",
+    val hostName: String = "",
+    val artworkAsset: String? = null,
+    val sourceUrl: String? = null,
+    val createdAt: Long,
+    val updatedAt: Long,
+)
+
+@Entity(
+    tableName = "timestamped_notes",
+    indices = [
+        Index(value = ["episodeId", "startPositionMs"]),
+        Index(value = ["mediaSignature"]),
+        Index(value = ["isPinned", "updatedAt"]),
+        Index(value = ["isDraft", "episodeId"]),
+    ],
+)
+data class TimestampedNoteEntity(
+    @PrimaryKey val id: String,
+    val episodeId: String,
+    val mediaSignature: String,
+    val startPositionMs: Long,
+    val endPositionMs: Long? = null,
+    val title: String,
+    val content: String,
+    val tagsCsv: String = "",
+    val category: String = "",
+    val colorHex: String = "#F59E0B",
+    val isPinned: Boolean = false,
+    val isDraft: Boolean = false,
+    val episodeTitle: String = "",
+    val podcastTitle: String = "",
+    val hostName: String = "",
+    val artworkAsset: String? = null,
+    val sourceUrl: String? = null,
+    val createdAt: Long,
+    val updatedAt: Long,
+)
+
+@Entity(
+    tableName = "transcript_quotes",
+    indices = [
+        Index(value = ["episodeId", "startPositionMs"]),
+        Index(value = ["mediaSignature"]),
+        Index(value = ["createdAt"]),
+    ],
+)
+data class TranscriptQuoteEntity(
+    @PrimaryKey val id: String,
+    val episodeId: String,
+    val mediaSignature: String,
+    val startPositionMs: Long,
+    val endPositionMs: Long,
+    val quoteText: String,
+    val speaker: String? = null,
+    val language: String = "en",
+    val personalNote: String = "",
+    val tagsCsv: String = "",
+    val colorHex: String = "#E879F9",
+    val episodeTitle: String = "",
+    val podcastTitle: String = "",
+    val hostName: String = "",
+    val artworkAsset: String? = null,
+    val sourceUrl: String? = null,
+    val createdAt: Long,
+    val updatedAt: Long,
+)
+
+@Entity(
+    tableName = "repeat_ranges",
+    indices = [
+        Index(value = ["episodeId", "startPositionMs"]),
+        Index(value = ["mediaSignature"]),
+        Index(value = ["updatedAt"]),
+    ],
+)
+data class RepeatRangeEntity(
+    @PrimaryKey val id: String,
+    val episodeId: String,
+    val mediaSignature: String,
+    val startPositionMs: Long,
+    val endPositionMs: Long,
+    val label: String,
+    val repeatCountTarget: Int = 0,
+    val loopDelayMs: Long = 0L,
+    val playbackSpeed: Float = 1.0f,
+    val episodeTitle: String = "",
+    val podcastTitle: String = "",
+    val hostName: String = "",
+    val artworkAsset: String? = null,
+    val sourceUrl: String? = null,
+    val createdAt: Long,
+    val updatedAt: Long,
+)
+
+@Entity(
+    tableName = "highlight_collections",
+    indices = [
+        Index(value = ["isPinned", "isFavorite", "updatedAt"]),
+    ],
+)
+data class HighlightCollectionEntity(
+    @PrimaryKey val id: String,
+    val name: String,
+    val description: String = "",
+    val iconName: String = "star",
+    val colorHex: String = "#E11D48",
+    val isPinned: Boolean = false,
+    val isFavorite: Boolean = false,
+    val isDefaultSeed: Boolean = false,
+    val createdAt: Long,
+    val updatedAt: Long,
+)
+
+@Entity(
+    tableName = "highlight_collection_items",
+    primaryKeys = ["collectionId", "itemType", "itemId"],
+    indices = [
+        Index(value = ["collectionId", "position"]),
+        Index(value = ["itemType", "itemId"]),
+    ],
+)
+data class HighlightCollectionItemEntity(
+    val collectionId: String,
+    val itemType: String,
+    val itemId: String,
+    val position: Int,
+    val addedAt: Long,
+)
+
+@Entity(
+    tableName = "audio_loudness_cache",
+    indices = [
+        Index(value = ["sourceUri"]),
+        Index(value = ["analyzedAt"]),
+    ],
+)
+data class AudioLoudnessEntity(
+    @PrimaryKey val episodeId: String,
+    val sourceUri: String = "",
+    val lastModifiedMs: Long = 0L,
+    val replayGainTrackDb: Float? = null,
+    val replayGainAlbumDb: Float? = null,
+    val replayGainTrackPeak: Float? = null,
+    val replayGainAlbumPeak: Float? = null,
+    val integratedLufs: Float? = null,
+    val truePeakLinear: Float? = null,
+    val analyzedAt: Long = 0L,
+)
+
+@Entity(
+    tableName = "voice_enhancement_profiles",
+    indices = [
+        Index(value = ["updatedAt"]),
+    ],
+)
+data class VoiceEnhancementProfileEntity(
+    @PrimaryKey val id: String,
+    val name: String,
+    val rumbleCutoffHz: Float = 85f,
+    val mudCutDb: Float = -2.2f,
+    val clarityGainDb: Float = 2.8f,
+    val presenceGainDb: Float = 3.2f,
+    val airGainDb: Float = 1.5f,
+    val deEsserAmount: Float = 0.35f,
+    val compressionAmount: Float = 0.40f,
+    val makeupGainDb: Float = 2.0f,
+    val limiterCeilingDb: Float = -1.0f,
+    val createdAt: Long,
+    val updatedAt: Long,
+)
+
+@Entity(
+    tableName = "transcript_search_segments",
+    indices = [
+        Index(value = ["episodeId", "cueIndex"]),
+        Index(value = ["episodeId", "startMs"]),
+        Index(value = ["contentHash"]),
+    ],
+)
+data class TranscriptSearchSegmentEntity(
+    @PrimaryKey val id: String,
+    val episodeId: String,
+    val episodeTitle: String,
+    val podcastId: String,
+    val podcastTitle: String,
+    val hostName: String,
+    val artworkAsset: String?,
+    val cueIndex: Int,
+    val startMs: Long,
+    val endMs: Long,
+    val text: String,
+    val speaker: String? = null,
+    val language: String = "en",
+    val contentHash: String = "",
+    val indexedAt: Long = 0L,
+)
+

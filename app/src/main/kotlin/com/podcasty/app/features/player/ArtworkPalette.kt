@@ -15,16 +15,110 @@ internal data class ArtworkPalette(
     val muted: Color,
     val backdrop: Color,
 ) {
-    fun shaderColors(): FloatArray {
+    val averageLuminance: Float
+        get() = (0.2126f * backdrop.red + 0.7152f * backdrop.green + 0.0722f * backdrop.blue).coerceIn(0f, 1f)
+
+    val isDarkArtwork: Boolean
+        get() = averageLuminance < 0.22f
+
+    val isBrightArtwork: Boolean
+        get() = averageLuminance > 0.72f
+
+    fun shaderColors(
+        brightnessMultiplier: Float = 1.0f,
+        saturationMultiplier: Float = 1.15f,
+    ): FloatArray {
         val averageBrightness = brightness(backdrop)
         val backgroundMuted = if (averageBrightness >= 220f && brightness(muted) < 40f) backdrop else muted
-        val colors = listOf(vibrant, dominant, backgroundMuted).flatMap { color ->
-            val luminance = color.red * 0.2126f + color.green * 0.7152f + color.blue * 0.0722f
-            val scale = if (luminance > 0.85f) 0.85f / luminance else 1f
-            listOf(color.red * scale, color.green * scale, color.blue * scale)
+        val rawColors = listOf(vibrant, dominant, backgroundMuted)
+        val adaptedColors = rawColors.map { color ->
+            adaptColorForDynamicBackdrop(
+                color = color,
+                isDarkCover = isDarkArtwork,
+                isBrightCover = isBrightArtwork,
+                brightnessMultiplier = brightnessMultiplier,
+                saturationMultiplier = saturationMultiplier,
+            )
+        }
+        val colors = adaptedColors.flatMap { color ->
+            listOf(color.red, color.green, color.blue)
         }.toFloatArray()
-        return colors + floatArrayOf(colors[3] * 0.2f, colors[4] * 0.2f, colors[5] * 0.2f)
+        val baseScale = (if (isDarkArtwork) 0.58f else 0.42f) * brightnessMultiplier.coerceIn(0.5f, 1.5f)
+        return colors + floatArrayOf(
+            (colors[3] * baseScale).coerceIn(0.06f, 0.85f),
+            (colors[4] * baseScale).coerceIn(0.06f, 0.85f),
+            (colors[5] * baseScale).coerceIn(0.06f, 0.85f),
+        )
     }
+
+    fun ambientGradientColors(
+        brightnessMultiplier: Float = 1.0f,
+        saturationMultiplier: Float = 1.15f,
+    ): List<Color> = listOf(vibrant, dominant, muted, backdrop).map { color ->
+        adaptColorForDynamicBackdrop(
+            color = color,
+            isDarkCover = isDarkArtwork,
+            isBrightCover = isBrightArtwork,
+            brightnessMultiplier = brightnessMultiplier,
+            saturationMultiplier = saturationMultiplier,
+        )
+    }
+}
+
+internal fun adaptColorForDynamicBackdrop(
+    color: Color,
+    isDarkCover: Boolean,
+    isBrightCover: Boolean,
+    brightnessMultiplier: Float = 1.0f,
+    saturationMultiplier: Float = 1.15f,
+): Color {
+    val r = color.red.coerceIn(0f, 1f)
+    val g = color.green.coerceIn(0f, 1f)
+    val b = color.blue.coerceIn(0f, 1f)
+    val maxC = maxOf(r, g, b)
+    val minC = minOf(r, g, b)
+    val delta = maxC - minC
+
+    val h = when {
+        delta < 1e-5f -> 0f
+        maxC == r -> (60f * (((g - b) / delta) % 6f) + 360f) % 360f
+        maxC == g -> (60f * (((b - r) / delta) + 2f) + 360f) % 360f
+        else -> (60f * (((r - g) / delta) + 4f) + 360f) % 360f
+    }
+    val rawSat = if (maxC < 1e-5f) 0f else (delta / maxC).coerceIn(0f, 1f)
+    val rawVal = maxC
+
+    // Lift saturation moderately so background colors feel rich and alive without clipping
+    val minSat = if (rawSat > 0.06f) 0.28f else 0f
+    val s = (rawSat * saturationMultiplier.coerceIn(0.4f, 2.0f)).coerceIn(minSat, 0.94f)
+    // Adaptive value range: lift very dark covers so the dynamic background glows visibly,
+    // and cap very bright covers so white lyrics and controls remain effortlessly readable.
+    val minVal = if (isDarkCover) 0.28f else 0.22f
+    val maxVal = if (isBrightCover) 0.74f else 0.82f
+    val liftedBaseValue = if (isDarkCover && rawVal < 0.36f) {
+        0.28f + rawVal * 0.65f
+    } else {
+        rawVal
+    }
+    val v = (liftedBaseValue * brightnessMultiplier.coerceIn(0.5f, 1.5f)).coerceIn(minVal, maxVal)
+
+    val c = v * s
+    val x = c * (1f - kotlin.math.abs(((h / 60f) % 2f) - 1f))
+    val m = v - c
+    val (r1, g1, b1) = when {
+        h < 60f -> Triple(c, x, 0f)
+        h < 120f -> Triple(x, c, 0f)
+        h < 180f -> Triple(0f, c, x)
+        h < 240f -> Triple(0f, x, c)
+        h < 300f -> Triple(x, 0f, c)
+        else -> Triple(c, 0f, x)
+    }
+    return Color(
+        red = (r1 + m).coerceIn(0f, 1f),
+        green = (g1 + m).coerceIn(0f, 1f),
+        blue = (b1 + m).coerceIn(0f, 1f),
+        alpha = 1f,
+    )
 }
 
 private fun brightness(c: Color): Float =

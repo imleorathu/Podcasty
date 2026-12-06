@@ -104,6 +104,24 @@ fun EpisodeContextMenu(
     onGoToPodcast: (Episode) -> Unit = {},
     onGoToHost: (Episode) -> Unit = {},
     onOpenEqualizer: (() -> Unit)? = null,
+    onOpenLyricsOptions: (() -> Unit)? = null,
+    isLyricsPanelOpen: Boolean = false,
+    lyricsWordSyncActive: Boolean = true,
+    onToggleLyricsWordSync: (() -> Unit)? = null,
+    lyricsBlurActive: Boolean = true,
+    onToggleLyricsBlur: (() -> Unit)? = null,
+    animatedArtworkActive: Boolean = true,
+    onToggleAnimatedArtwork: (() -> Unit)? = null,
+    onRefreshLyrics: (() -> Unit)? = null,
+    onAddBookmark: (() -> Unit)? = null,
+    onAddTimestampedNote: (() -> Unit)? = null,
+    onOpenBookmarksAndNotes: (() -> Unit)? = null,
+    onOpenAbRepeat: (() -> Unit)? = null,
+    onOpenSavedQuotes: (() -> Unit)? = null,
+    onOpenHighlightCollections: (() -> Unit)? = null,
+    onShareTimestamp: (() -> Unit)? = null,
+    onExportNotes: (() -> Unit)? = null,
+    onSearchInEpisode: (() -> Unit)? = null,
     onBottomSheetRequested: (EpisodeContextBottomSheetRequest) -> Unit = {},
     onCloseFullscreenThen: ((() -> Unit) -> Unit) = { action -> action() },
     anchor: @Composable () -> Unit,
@@ -123,6 +141,126 @@ fun EpisodeContextMenu(
         val showPlayNext = actions.playNext && !isCurrent
         val showAddToQueue = actions.addToQueue && !isCurrent && episode.id !in playbackQueue.activeEpisodeIds
         val entries = buildList {
+            if (onAddBookmark != null || onAddTimestampedNote != null || onOpenBookmarksAndNotes != null || onOpenAbRepeat != null || onSearchInEpisode != null) {
+                if (onSearchInEpisode != null) {
+                    add(
+                        ContextActionMenuEntry.Action(
+                            "Search Inside Episode",
+                            MaterialSymbols.Search,
+                        ) { onDismiss(); onSearchInEpisode() },
+                    )
+                }
+                if (onAddBookmark != null) {
+                    add(
+                        ContextActionMenuEntry.Action(
+                            "Add Bookmark",
+                            MaterialSymbols.Star,
+                        ) {
+                            hapticFeedback.performHapticFeedback(HapticFeedbackType.Confirm)
+                            onDismiss()
+                            onAddBookmark()
+                        },
+                    )
+                }
+                if (onAddTimestampedNote != null) {
+                    add(
+                        ContextActionMenuEntry.Action(
+                            "Add Timestamped Note",
+                            MaterialSymbols.Edit,
+                        ) { onDismiss(); onAddTimestampedNote() },
+                    )
+                }
+                if (onOpenBookmarksAndNotes != null) {
+                    add(
+                        ContextActionMenuEntry.Action(
+                            "Bookmarks & Notes",
+                            MaterialSymbols.Label,
+                        ) { onDismiss(); onOpenBookmarksAndNotes() },
+                    )
+                }
+                if (onOpenAbRepeat != null) {
+                    add(
+                        ContextActionMenuEntry.Action(
+                            "A–B Repeat",
+                            MaterialSymbols.Repeat,
+                        ) { onDismiss(); onOpenAbRepeat() },
+                    )
+                }
+                if (onOpenSavedQuotes != null) {
+                    add(
+                        ContextActionMenuEntry.Action(
+                            "Saved Quotes",
+                            MaterialSymbols.Chat,
+                        ) { onDismiss(); onOpenSavedQuotes() },
+                    )
+                }
+                if (onOpenHighlightCollections != null) {
+                    add(
+                        ContextActionMenuEntry.Action(
+                            "Highlight Collections",
+                            MaterialSymbols.QueueMusic,
+                        ) { onDismiss(); onOpenHighlightCollections() },
+                    )
+                }
+                if (onShareTimestamp != null) {
+                    add(
+                        ContextActionMenuEntry.Action(
+                            "Share Timestamp",
+                            MaterialSymbols.Share,
+                        ) { onDismiss(); onShareTimestamp() },
+                    )
+                }
+                if (onExportNotes != null) {
+                    add(
+                        ContextActionMenuEntry.Action(
+                            "Export Notes",
+                            MaterialSymbols.Download,
+                        ) { onDismiss(); onExportNotes() },
+                    )
+                }
+                add(ContextActionMenuEntry.Divider)
+            }
+            if (onOpenLyricsOptions != null) {
+                add(
+                    ContextActionMenuEntry.Action(
+                        "Lyrics & background options",
+                        MaterialSymbols.Lyrics,
+                    ) { onDismiss(); onOpenLyricsOptions() },
+                )
+                if (isLyricsPanelOpen && onToggleLyricsWordSync != null) {
+                    add(
+                        ContextActionMenuEntry.Action(
+                            if (lyricsWordSyncActive) "Switch to line-by-line lyrics" else "Switch to word-by-word lyrics",
+                            MaterialSymbols.Chat,
+                        ) { onDismiss(); onToggleLyricsWordSync() },
+                    )
+                }
+                if (isLyricsPanelOpen && onToggleLyricsBlur != null) {
+                    add(
+                        ContextActionMenuEntry.Action(
+                            if (lyricsBlurActive) "Disable lyrics blur effect" else "Enable lyrics blur effect",
+                            MaterialSymbols.Tune,
+                        ) { onDismiss(); onToggleLyricsBlur() },
+                    )
+                }
+                if (onToggleAnimatedArtwork != null) {
+                    add(
+                        ContextActionMenuEntry.Action(
+                            if (animatedArtworkActive) "Disable animated artwork" else "Enable animated artwork",
+                            MaterialSymbols.Palette,
+                        ) { onDismiss(); onToggleAnimatedArtwork() },
+                    )
+                }
+                if (isLyricsPanelOpen && onRefreshLyrics != null) {
+                    add(
+                        ContextActionMenuEntry.Action(
+                            "Search or refresh lyrics",
+                            MaterialSymbols.Refresh,
+                        ) { onDismiss(); onRefreshLyrics() },
+                    )
+                }
+                add(ContextActionMenuEntry.Divider)
+            }
             if (onOpenEqualizer != null) {
                 add(
                     ContextActionMenuEntry.Action(

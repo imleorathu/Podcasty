@@ -94,6 +94,8 @@ data class PlaybackQueueSnapshot(
     val currentIndex: Int = -1,
     val shuffle: Boolean = false,
     val repeatMode: RepeatMode = RepeatMode.Off,
+    val queueDomain: MediaContentType = MediaContentType.Music,
+    val playbackSpeed: Float = 1.0f,
 ) {
     val currentEpisodeId: String?
         get() = activeEpisodeIds.getOrNull(currentIndex)

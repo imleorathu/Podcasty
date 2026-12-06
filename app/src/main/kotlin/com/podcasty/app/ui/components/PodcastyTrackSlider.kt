@@ -27,6 +27,7 @@ import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
 import androidx.compose.ui.geometry.CornerRadius
+import androidx.compose.ui.geometry.Offset
 import androidx.compose.ui.geometry.Size
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.graphics.drawscope.DrawScope
@@ -70,6 +71,9 @@ fun PodcastyTrackSlider(
     activeTrackColor: Color? = null,
     inactiveTrackColor: Color? = null,
     trackAlignment: Alignment = Alignment.Center,
+    markerFractions: List<Float> = emptyList(),
+    loopStartFraction: Float? = null,
+    loopEndFraction: Float? = null,
 ) {
     val colors = LocalPodcastyColors.current
     var isInteracting by remember { mutableStateOf(false) }
@@ -215,6 +219,44 @@ fun PodcastyTrackSlider(
             val fraction = displayedFractionState.value
             if (fraction > 0f) {
                 drawTrack(filledTrackColor, fraction)
+            }
+            val lStart = loopStartFraction?.coerceIn(0f, 1f)
+            val lEnd = loopEndFraction?.coerceIn(0f, 1f)
+            if (lStart != null && lEnd != null && lEnd > lStart) {
+                val startX = size.width * lStart
+                val endX = size.width * lEnd
+                drawRoundRect(
+                    color = colors.accentAmber.copy(alpha = 0.55f),
+                    topLeft = Offset(startX, 0f),
+                    size = Size((endX - startX).coerceAtLeast(2f), size.height),
+                    cornerRadius = CornerRadius(size.height / 2f, size.height / 2f),
+                )
+            } else if (lStart != null) {
+                val startX = (size.width * lStart).coerceIn(2f, (size.width - 2f).coerceAtLeast(2f))
+                drawCircle(
+                    color = colors.accentAmber,
+                    radius = (size.height * 0.65f).coerceAtLeast(3f),
+                    center = Offset(startX, size.height / 2f),
+                )
+            }
+            if (markerFractions.isNotEmpty() && size.width > 0f) {
+                val markerRadius = (size.height * 0.48f).coerceAtLeast(2.5f)
+                val centerY = size.height / 2f
+                for (rawMarker in markerFractions) {
+                    if (!rawMarker.isFinite()) continue
+                    val m = rawMarker.coerceIn(0.005f, 0.995f)
+                    val cx = size.width * m
+                    drawCircle(
+                        color = colors.primary,
+                        radius = markerRadius + 1.2f,
+                        center = Offset(cx, centerY),
+                    )
+                    drawCircle(
+                        color = colors.onPrimary,
+                        radius = markerRadius * 0.65f,
+                        center = Offset(cx, centerY),
+                    )
+                }
             }
         }
     }

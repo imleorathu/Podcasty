@@ -202,11 +202,18 @@ interface PodcastRepository {
 
     suspend fun deleteEpisodesCascade(episodeIds: List<String>)
 
-    // Multi-Queue Persistent Music Queues
+    // Multi-Queue Persistent Music & Podcast Queues
     fun observeMusicQueues(): Flow<List<MusicQueue>>
     suspend fun getMusicQueues(): List<MusicQueue>
     suspend fun ensureDefaultMusicQueue(): MusicQueue
-    suspend fun createMusicQueue(name: String, initialEpisodeIds: List<String> = emptyList(), activate: Boolean = false): String
+    suspend fun ensureDefaultPodcastQueue(): MusicQueue
+    suspend fun ensureDefaultQueueForDomain(domain: MediaContentType): MusicQueue
+    suspend fun createMusicQueue(
+        name: String,
+        initialEpisodeIds: List<String> = emptyList(),
+        activate: Boolean = false,
+        domain: MediaContentType = MediaContentType.Music,
+    ): String
     suspend fun renameMusicQueue(queueId: String, newName: String)
     suspend fun deleteMusicQueue(queueId: String)
     suspend fun setActiveMusicQueue(queueId: String)
@@ -219,6 +226,7 @@ interface PodcastRepository {
         repeatMode: RepeatMode,
         currentEpisodeId: String?,
         currentPositionMs: Long,
+        playbackSpeed: Float = 1.0f,
     )
 
     // Metadata updates after TagLib editing

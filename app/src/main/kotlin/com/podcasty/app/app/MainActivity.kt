@@ -67,13 +67,17 @@ import com.podcasty.app.features.folder.RenameFileBottomSheet
 import com.podcasty.app.features.home.HomeViewModel
 import com.podcasty.app.features.hosts.HostsViewModel
 import com.podcasty.app.features.insights.InsightViewModel
+import com.podcasty.app.features.player.EpisodeTranscriptSearchSheet
 import com.podcasty.app.features.player.EqualizerBottomSheet
 import com.podcasty.app.features.podcast.LinkEpisodeAudioBottomSheet
 import com.podcasty.app.features.podcasts.PodcastsViewModel
 import com.podcasty.app.features.search.SearchViewModel
 import com.podcasty.app.features.tags.RawPcmConfigBottomSheet
 import com.podcasty.app.features.tags.TagEditorBottomSheet
+import com.podcasty.app.highlights.HighlightItemType
 import com.podcasty.app.navigation.AppIntent
+import kotlinx.coroutines.flow.flatMapLatest
+import kotlinx.coroutines.flow.flowOf
 import com.podcasty.app.navigation.PodcastyApp
 import com.podcasty.app.navigation.PodcastyAppCallbacks
 import com.podcasty.app.navigation.PodcastyAppModels
@@ -132,10 +136,39 @@ class MainActivity : ComponentActivity() {
     private var showQueueManagerForIds by mutableStateOf<List<String>?>(null) // null = closed, empty = manage, non-empty = add picker
     private var showExcludedFoldersSheet by mutableStateOf(false)
     private var showEqualizerSheet by mutableStateOf(false)
+    private var showTranscriptSearchSheet by mutableStateOf(false)
+    private var transcriptSearchAllEpisodes by mutableStateOf(false)
+    private var transcriptSearchInitialQuery by mutableStateOf("")
+    private var highlightedTranscriptSearchTerm by mutableStateOf<String?>(null)
     private var showDuplicateSheet by mutableStateOf(false)
     private var duplicateResult by mutableStateOf<com.podcasty.app.storage.DuplicateMusicResult?>(null)
     private var duplicateJob: kotlinx.coroutines.Job? = null
     private var pendingConsentAction: PendingMediaStoreFileAction? = null
+    private var pendingHighlightExportContent by mutableStateOf<String?>(null)
+    private var pendingHighlightExportFileName by mutableStateOf("Podcasty_Highlights.md")
+
+    private val exportHighlightsFileLauncher =
+        registerForActivityResult(ActivityResultContracts.CreateDocument("*/*")) { uri ->
+            val content = pendingHighlightExportContent
+            val fileName = pendingHighlightExportFileName
+            pendingHighlightExportContent = null
+            if (uri == null || content == null) return@registerForActivityResult
+            lifecycleScope.launch {
+                val ok = withContext(Dispatchers.IO) {
+                    runCatching {
+                        contentResolver.openOutputStream(uri)?.use { out ->
+                            out.write(content.toByteArray(Charsets.UTF_8))
+                        } ?: return@runCatching false
+                        true
+                    }.getOrDefault(false)
+                }
+                activeNoticeDialog = if (ok) {
+                    PlaybackUiNotice.Info("Highlights exported", "Saved \"$fileName\" in UTF-8.")
+                } else {
+                    PlaybackUiNotice.Info("Export failed", "Could not write \"$fileName\" to the chosen location.")
+                }
+            }
+        }
 
     private val mediaStoreConsentLauncher =
         registerForActivityResult(ActivityResultContracts.StartIntentSenderForResult()) { result ->
@@ -485,6 +518,7 @@ class MainActivity : ComponentActivity() {
             val currentPlaybackEpisode by container.playbackController.currentEpisodeState.collectAsStateWithLifecycle()
             val playbackQueue by container.playbackController.queue.collectAsStateWithLifecycle()
             val sleepTimer by container.playbackController.sleepTimer.collectAsStateWithLifecycle()
+            val abRepeatState by container.playbackController.abRepeatState.collectAsStateWithLifecycle()
             val activeTranscriptDoc by container.playbackController.activeTranscriptDocument.collectAsStateWithLifecycle()
             val availableTranscriptDocs by container.playbackController.availableTranscripts.collectAsStateWithLifecycle()
             val addPodcastState by addPodcastViewModel.uiState.collectAsStateWithLifecycle()
@@ -494,6 +528,51 @@ class MainActivity : ComponentActivity() {
             } else {
                 LiveCaptionUiState()
             }
+
+            val currentMediaKey = playbackState.itemOrNull()?.episodeId.orEmpty()
+            val currentEpisodeBookmarks by remember(currentMediaKey) {
+                if (currentMediaKey.isBlank()) flowOf(emptyList())
+                else container.highlightsRepository.observeBookmarksForEpisode(currentMediaKey)
+            }.collectAsStateWithLifecycle(initialValue = emptyList())
+            val currentEpisodeNotes by remember(currentMediaKey) {
+                if (currentMediaKey.isBlank()) flowOf(emptyList())
+                else container.highlightsRepository.observeNotesForEpisode(currentMediaKey)
+            }.collectAsStateWithLifecycle(initialValue = emptyList())
+            val currentEpisodeQuotes by remember(currentMediaKey) {
+                if (currentMediaKey.isBlank()) flowOf(emptyList())
+                else container.highlightsRepository.observeQuotesForEpisode(currentMediaKey)
+            }.collectAsStateWithLifecycle(initialValue = emptyList())
+            val currentEpisodeRepeatRanges by remember(currentMediaKey) {
+                if (currentMediaKey.isBlank()) flowOf(emptyList())
+                else container.highlightsRepository.observeRepeatRangesForEpisode(currentMediaKey)
+            }.collectAsStateWithLifecycle(initialValue = emptyList())
+            var currentEpisodeDraftNote by remember(currentMediaKey) {
+                mutableStateOf<com.podcasty.app.highlights.TimestampedNote?>(null)
+            }
+            LaunchedEffect(currentMediaKey, currentPlaybackEpisode?.id) {
+                if (currentMediaKey.isNotBlank()) {
+                    currentEpisodeDraftNote = withContext(Dispatchers.IO) {
+                        container.highlightsRepository.getDraftNote(currentMediaKey)
+                    }
+                    val ep = currentPlaybackEpisode
+                    if (ep != null && ep.id == currentMediaKey) {
+                        withContext(Dispatchers.IO) {
+                            container.highlightsRepository.reconnectMovedMediaHighlights(ep)
+                        }
+                    }
+                } else {
+                    currentEpisodeDraftNote = null
+                }
+            }
+            val allUnifiedHighlights by remember {
+                container.highlightsRepository.observeAllUnifiedHighlights()
+            }.collectAsStateWithLifecycle(initialValue = emptyList())
+            val highlightCollections by remember {
+                container.highlightsRepository.observeCollections()
+            }.collectAsStateWithLifecycle(initialValue = emptyList())
+            val highlightCollectionItems by remember {
+                container.highlightsRepository.observeAllCollectionItems()
+            }.collectAsStateWithLifecycle(initialValue = emptyList())
 
             val scope = rememberCoroutineScope()
             var isFullScreenPlayerVisible by remember { mutableStateOf(false) }
@@ -603,6 +682,16 @@ class MainActivity : ComponentActivity() {
                 hasAsrTokenStored = hasAsrTokenStoredState,
                 hasYouTubeApiKeyStored = hasYouTubeApiKeyStoredState,
                 musicBrowserState = musicBrowserState,
+                abRepeatState = abRepeatState,
+                currentEpisodeBookmarks = currentEpisodeBookmarks,
+                currentEpisodeNotes = currentEpisodeNotes,
+                currentEpisodeQuotes = currentEpisodeQuotes,
+                currentEpisodeRepeatRanges = currentEpisodeRepeatRanges,
+                currentEpisodeDraftNote = currentEpisodeDraftNote,
+                allUnifiedHighlights = allUnifiedHighlights,
+                highlightCollections = highlightCollections,
+                highlightCollectionItems = highlightCollectionItems,
+                highlightedSearchTerm = highlightedTranscriptSearchTerm,
             )
 
             val callbacks = remember(scope) {
@@ -791,6 +880,100 @@ class MainActivity : ComponentActivity() {
                 onShowSpeedBadgeChanged = { show -> scope.launch { container.preferences.setShowSpeedBadge(show) } },
                 onKeepScreenOnChanged = { keep -> scope.launch { container.preferences.setKeepScreenOnForTranscript(keep) } },
                 onLivingArtworkChanged = { living -> scope.launch { container.preferences.setLivingArtworkBackground(living) } },
+                onAnimatedArtworkChanged = { anim -> scope.launch { container.preferences.setAnimatedArtworkEnabled(anim) } },
+                onPlayerBackgroundModeChanged = { mode -> scope.launch { container.preferences.setPlayerBackgroundMode(mode) } },
+                onBackgroundBlurIntensityChanged = { v -> scope.launch { container.preferences.setBackgroundBlurIntensity(v) } },
+                onBackgroundBrightnessChanged = { v -> scope.launch { container.preferences.setBackgroundBrightness(v) } },
+                onBackgroundMotionIntensityChanged = { v -> scope.launch { container.preferences.setBackgroundMotionIntensity(v) } },
+                onBackgroundSaturationChanged = { v -> scope.launch { container.preferences.setBackgroundSaturation(v) } },
+                onResetBackgroundAppearance = { scope.launch { container.preferences.resetBackgroundAppearance() } },
+                onLyricsDisplayModeChanged = { mode -> scope.launch { container.preferences.setLyricsDisplayMode(mode) } },
+                onLyricsBlurEnabledChanged = { enabled -> scope.launch { container.preferences.setLyricsBlurEnabled(enabled) } },
+                onLyricsAlignmentChanged = { align -> scope.launch { container.preferences.setLyricsAlignment(align) } },
+                onResetLyricsAppearance = {
+                    scope.launch {
+                        container.preferences.resetLyricsAppearance()
+                        container.playbackController.setLyricsSyncOffsetMs(0)
+                    }
+                },
+                onRefreshLyricsForEpisode = { episode ->
+                    scope.launch {
+                        container.playbackController.refreshTranscriptForCurrentEpisode()
+                        activeNoticeDialog = PlaybackUiNotice.Info(
+                            "Lyrics refreshed",
+                            "Re-scanned embedded tags, local sidecar files, and cached lyrics for \"${episode.title}\".",
+                        )
+                    }
+                },
+                onSaveEditedLyricsForEpisode = { episode, updatedText ->
+                    scope.launch {
+                        val settings = container.preferences.settings.first()
+                        val doc = container.repository.saveTranscript(
+                            episodeId = episode.id,
+                            rawContent = updatedText,
+                            fileName = "${episode.title}.lrc",
+                            language = settings.preferredTranscriptLanguage,
+                            source = TranscriptSource.AuthorizedImport,
+                        )
+                        container.playbackController.refreshTranscriptForCurrentEpisode()
+                        activeNoticeDialog = PlaybackUiNotice.Info(
+                            "Lyrics saved",
+                            "Saved ${doc.cues.size} lyric lines (${doc.format.label}) for \"${episode.title}\".",
+                        )
+                    }
+                },
+                onExportLyricsForEpisode = { episode, rawText ->
+                    scope.launch {
+                        val dir = File(filesDir, "exported_lyrics").apply { mkdirs() }
+                        val safeName = episode.title.replace(Regex("[^a-zA-Z0-9._ -]"), "_").ifBlank { episode.id }
+                        val targetFile = File(dir, "$safeName.lrc")
+                        withContext(Dispatchers.IO) {
+                            targetFile.writeText(rawText)
+                        }
+                        runCatching {
+                            val sendIntent = Intent(Intent.ACTION_SEND).apply {
+                                type = "text/plain"
+                                putExtra(Intent.EXTRA_SUBJECT, "${episode.title} - Lyrics")
+                                putExtra(Intent.EXTRA_TEXT, rawText)
+                            }
+                            startActivity(Intent.createChooser(sendIntent, "Export or Share Lyrics"))
+                        }.onFailure {
+                            activeNoticeDialog = PlaybackUiNotice.Info(
+                                "Lyrics exported",
+                                "Saved lyrics to ${targetFile.absolutePath}.",
+                            )
+                        }
+                    }
+                },
+                onAudioProcessingModeChanged = { modeId ->
+                    container.equalizerController.setAudioProcessingMode(
+                        com.podcasty.app.audio.AudioProcessingMode.fromId(modeId),
+                    )
+                },
+                onRepairMissingArtwork = {
+                    scope.launch {
+                        val settings = container.preferences.settings.first()
+                        val report = container.artworkRepairService.repairExistingLibraryArtwork(
+                            allowOnlineLookup = settings.onlineArtworkRepairEnabled,
+                            preferWifiOnly = settings.preferWifiForArtworkDownloads,
+                        )
+                        container.playbackController.refreshCurrentEpisode()
+                        activeNoticeDialog = PlaybackUiNotice.Info(
+                            "Artwork repair completed",
+                            "Inspected ${report.inspectedCount} tracks: repaired ${report.repairedLocalCount} from local/embedded sources and ${report.repairedOnlineCount} from online metadata (${report.skippedCustomCount} custom covers preserved).",
+                        )
+                    }
+                },
+                onOnlineArtworkRepairChanged = { enabled ->
+                    scope.launch { container.preferences.setOnlineArtworkRepairEnabled(enabled) }
+                },
+                onPreferWifiForArtworkChanged = { wifiOnly ->
+                    scope.launch { container.preferences.setPreferWifiForArtworkDownloads(wifiOnly) }
+                },
+                onLyricsSyncOffsetChanged = container.playbackController::setLyricsSyncOffsetMs,
+                onShowApproximateWordSyncChanged = { approx ->
+                    scope.launch { container.preferences.setShowApproximateWordSync(approx) }
+                },
                 onAutoDownloadChanged = { auto -> scope.launch { container.preferences.setAutoDownloadSaved(auto) } },
                 // New Settings callbacks
                 onSelectDefaultMusicFolder = {
@@ -867,7 +1050,14 @@ class MainActivity : ComponentActivity() {
                     scope.launch { container.preferences.setResumePreviousPlayback(v) }
                 },
                 onPlayerSecondaryControlsChanged = { v -> scope.launch { container.preferences.setPlayerSecondaryControls(v) } },
-                onReplayGainModeChanged = { v -> scope.launch { container.preferences.setReplayGainMode(v) } },
+                onReplayGainModeChanged = { v -> container.equalizerController.setReplayGainMode(com.podcasty.app.audio.ReplayGainMode.fromId(v)) },
+                onNormalizationEnabledChanged = container.equalizerController::setNormalizationEnabled,
+                onLoudnessNormalizationEnabledChanged = container.equalizerController::setLoudnessNormalizationEnabled,
+                onTargetLoudnessLufsChanged = container.equalizerController::setTargetLoudnessLufs,
+                onNormalizationPreventClippingChanged = container.equalizerController::setNormalizationPreventClipping,
+                onVoiceEnhancementEnabledChanged = container.equalizerController::setVoiceEnhancementEnabled,
+                onVoiceEnhancementAutoForPodcastsChanged = container.equalizerController::setVoiceEnhancementAutoForPodcasts,
+                onVoiceEnhancementPresetSelected = container.equalizerController::selectVoiceEnhancementPreset,
                 onShakeSkipSensitivityChanged = { v -> scope.launch { container.preferences.setShakeSkipSensitivity(v) } },
                 onOptionalHomeCategoryChanged = { v -> scope.launch { container.preferences.setOptionalHomeCategory(v) } },
                 onRemovePlayedFromQueueChanged = { v -> scope.launch { container.preferences.setRemovePlayedFromQueue(v) } },
@@ -942,9 +1132,181 @@ class MainActivity : ComponentActivity() {
                 onMusicLoadMoreArtists = musicBrowserViewModel::loadMoreArtists,
                 onMusicLoadMoreFolderSongs = musicBrowserViewModel::loadMoreFolderSongs,
                 onOpenQueueManager = { showQueueManagerForIds = emptyList() },
+                onSwitchQueueDomain = { domain ->
+                    container.playbackController.switchQueueDomain(domain, autoPlay = false)
+                },
+                onOpenTranscriptWordSearch = { searchAll, initialQuery ->
+                    transcriptSearchAllEpisodes = searchAll
+                    transcriptSearchInitialQuery = initialQuery
+                    showTranscriptSearchSheet = true
+                },
                 onOpenExcludedFolders = { showExcludedFoldersSheet = true },
                 onOpenEqualizer = { showEqualizerSheet = true },
                 onHandleFileOrQueueRequest = ::handleFileOrQueueRequest,
+                onQuickAddBookmark = { episode, posMs, titleOverride ->
+                    scope.launch {
+                        container.highlightsRepository.addOrUpdateBookmark(
+                            episode = episode,
+                            positionMs = posMs,
+                            title = titleOverride,
+                        )
+                    }
+                },
+                onSaveBookmark = { episode, posMs, endMs, title, desc, tags, colorHex, existingId ->
+                    scope.launch {
+                        container.highlightsRepository.addOrUpdateBookmark(
+                            episode = episode,
+                            positionMs = posMs,
+                            endPositionMs = endMs,
+                            title = title,
+                            description = desc,
+                            tags = tags,
+                            colorHex = colorHex,
+                            existingId = existingId,
+                        )
+                    }
+                },
+                onDeleteBookmark = { id ->
+                    scope.launch { container.highlightsRepository.deleteBookmark(id) }
+                },
+                onSaveNote = { episode, startMs, endMs, title, content, tags, category, colorHex, isPinned, isDraft, existingId ->
+                    scope.launch {
+                        val saved = container.highlightsRepository.saveNote(
+                            episode = episode,
+                            startPositionMs = startMs,
+                            endPositionMs = endMs,
+                            title = title,
+                            content = content,
+                            tags = tags,
+                            category = category,
+                            colorHex = colorHex,
+                            isPinned = isPinned,
+                            isDraft = isDraft,
+                            existingId = existingId,
+                        )
+                        currentEpisodeDraftNote = if (isDraft) saved else null
+                    }
+                },
+                onDiscardDraftNote = { mediaKey ->
+                    scope.launch {
+                        container.highlightsRepository.clearDraftNote(mediaKey)
+                        currentEpisodeDraftNote = null
+                    }
+                },
+                onDuplicateNote = { noteId ->
+                    scope.launch { container.highlightsRepository.duplicateNote(noteId) }
+                },
+                onTogglePinNote = { noteId ->
+                    scope.launch { container.highlightsRepository.toggleNotePinned(noteId) }
+                },
+                onDeleteNote = { noteId ->
+                    scope.launch { container.highlightsRepository.deleteNote(noteId) }
+                },
+                onSaveQuote = { episode, startMs, endMs, text, speaker ->
+                    scope.launch {
+                        container.highlightsRepository.saveTranscriptQuote(
+                            episode = episode,
+                            startPositionMs = startMs,
+                            endPositionMs = endMs,
+                            quoteText = text,
+                            speaker = speaker,
+                        )
+                    }
+                },
+                onDeleteQuote = { quoteId ->
+                    scope.launch { container.highlightsRepository.deleteQuote(quoteId) }
+                },
+                onSetAbPointA = container.playbackController::setAbRepeatPointA,
+                onSetAbPointB = container.playbackController::setAbRepeatPointB,
+                onConfigureAbRepeat = { startMs, endMs, label, repeatCountTarget, loopDelayMs, speed, seekToStart ->
+                    container.playbackController.configureAbRepeat(
+                        startMs = startMs,
+                        endMs = endMs,
+                        label = label,
+                        repeatCountTarget = repeatCountTarget,
+                        loopDelayMs = loopDelayMs,
+                        speed = speed,
+                        seekToStart = seekToStart,
+                    )
+                },
+                onUpdateAbRepeatSettings = container.playbackController::updateAbRepeatConfig,
+                onSaveRepeatRange = { episode, startMs, endMs, label, repeatCount, delayMs, speed ->
+                    scope.launch {
+                        container.highlightsRepository.saveRepeatRange(
+                            episode = episode,
+                            startPositionMs = startMs,
+                            endPositionMs = endMs,
+                            label = label,
+                            repeatCountTarget = repeatCount,
+                            loopDelayMs = delayMs,
+                            playbackSpeed = speed,
+                        )
+                    }
+                },
+                onDeleteRepeatRange = { loopId ->
+                    scope.launch { container.highlightsRepository.deleteRepeatRange(loopId) }
+                },
+                onClearAbRepeat = container.playbackController::clearAbRepeat,
+                onCreateOrUpdateHighlightCollection = { name, desc, colorHex, existingId ->
+                    scope.launch {
+                        container.highlightsRepository.createOrUpdateCollection(
+                            name = name,
+                            description = desc,
+                            colorHex = colorHex,
+                            existingId = existingId,
+                        )
+                    }
+                },
+                onTogglePinHighlightCollection = { colId ->
+                    scope.launch { container.highlightsRepository.toggleCollectionPinned(colId) }
+                },
+                onDeleteHighlightCollection = { colId ->
+                    scope.launch { container.highlightsRepository.deleteCollection(colId) }
+                },
+                onToggleItemInHighlightCollection = { colId, itemType, itemId, add ->
+                    scope.launch {
+                        if (add) {
+                            container.highlightsRepository.addItemToCollection(colId, itemType, itemId)
+                        } else {
+                            container.highlightsRepository.removeItemFromCollection(colId, itemType, itemId)
+                        }
+                    }
+                },
+                onOpenHighlightAtTimestamp = { epId, posMs, loopEndMs, loopLabel ->
+                    container.playbackController.openEpisodeAtPositionPreservingPlayState(
+                        episodeId = epId,
+                        targetPositionMs = posMs,
+                        abLoopEndMs = loopEndMs,
+                        abLoopLabel = loopLabel,
+                    )
+                },
+                onDeleteHighlightItem = { itemType, itemId ->
+                    scope.launch {
+                        when (itemType) {
+                            HighlightItemType.BOOKMARK -> container.highlightsRepository.deleteBookmark(itemId)
+                            HighlightItemType.NOTE -> container.highlightsRepository.deleteNote(itemId)
+                            HighlightItemType.QUOTE -> container.highlightsRepository.deleteQuote(itemId)
+                            HighlightItemType.REPEAT_RANGE -> container.highlightsRepository.deleteRepeatRange(itemId)
+                        }
+                    }
+                },
+                onShareHighlightText = { subject, body ->
+                    runCatching {
+                        val clipboard = getSystemService(android.content.ClipboardManager::class.java)
+                        clipboard?.setPrimaryClip(android.content.ClipData.newPlainText(subject, body))
+                        val sendIntent = Intent(Intent.ACTION_SEND).apply {
+                            type = "text/plain"
+                            putExtra(Intent.EXTRA_SUBJECT, subject)
+                            putExtra(Intent.EXTRA_TEXT, body)
+                        }
+                        startActivity(Intent.createChooser(sendIntent, subject))
+                    }
+                },
+                onSaveHighlightExportFile = { fileName, _, content ->
+                    pendingHighlightExportFileName = fileName
+                    pendingHighlightExportContent = content
+                    exportHighlightsFileLauncher.launch(fileName)
+                },
                 )
             }
 
@@ -1104,6 +1466,9 @@ class MainActivity : ComponentActivity() {
                         onCreateQueue = { name, ids ->
                             container.playbackController.createMusicQueue(name, ids, activate = false)
                         },
+                        onCreateQueueInDomain = { name, ids, domain ->
+                            container.playbackController.createMusicQueue(name, ids, activate = false, domain = domain)
+                        },
                         onRenameQueue = container.playbackController::renameMusicQueue,
                         onDeleteQueue = container.playbackController::deleteMusicQueue,
                         onClearActiveQueue = container.playbackController::clearQueue,
@@ -1152,6 +1517,73 @@ class MainActivity : ComponentActivity() {
                         onResetEqualizer = container.equalizerController::resetEqualizer,
                         onRestoreDefaults = container.equalizerController::restoreDefaultPresets,
                         onDismiss = { showEqualizerSheet = false },
+                        onUpdateParametricBand = container.equalizerController::updateParametricBand,
+                        onLimiterEnabledChanged = container.equalizerController::setLimiterEnabled,
+                        onDuplicatePreset = container.equalizerController::duplicateCustomPreset,
+                        onImportAutoEqText = { raw -> container.equalizerController.importAutoEqOrParametricPresetText(raw) },
+                        onExportAutoEqText = container.equalizerController::exportCurrentPresetAsAutoEqText,
+                        onApplyAutoEqProfile = container.equalizerController::applyAutoEqProfile,
+                        onClearAutoEqProfile = container.equalizerController::clearAutoEqProfile,
+                        onAutoEqAutoSwitchChanged = container.equalizerController::setAutoEqAutoSwitchByDevice,
+                        onAssignProfileToDevice = container.equalizerController::assignCurrentProfileToConnectedDevice,
+                        onAudioProcessingModeChanged = container.equalizerController::setAudioProcessingMode,
+                        onNormalizationEnabledChanged = container.equalizerController::setNormalizationEnabled,
+                        onReplayGainModeChanged = container.equalizerController::setReplayGainMode,
+                        onLoudnessNormalizationEnabledChanged = container.equalizerController::setLoudnessNormalizationEnabled,
+                        onTargetLoudnessLufsChanged = container.equalizerController::setTargetLoudnessLufs,
+                        onTargetPodcastLoudnessLufsChanged = container.equalizerController::setTargetPodcastLoudnessLufs,
+                        onTruePeakCeilingDbChanged = container.equalizerController::setTruePeakCeilingDb,
+                        onNormalizationPreventClippingChanged = container.equalizerController::setNormalizationPreventClipping,
+                        onNormalizationPreampDbChanged = container.equalizerController::setNormalizationPreampDb,
+                        onNormalizationMaxGainDbChanged = container.equalizerController::setNormalizationMaxGainDb,
+                        onVoiceEnhancementEnabledChanged = container.equalizerController::setVoiceEnhancementEnabled,
+                        onVoiceEnhancementAutoForPodcastsChanged = container.equalizerController::setVoiceEnhancementAutoForPodcasts,
+                        onSelectVoiceEnhancementPreset = container.equalizerController::selectVoiceEnhancementPreset,
+                        onUpdateVoiceEnhancementParameters = container.equalizerController::updateVoiceEnhancementParameters,
+                        onSaveCustomVoiceProfile = container.equalizerController::saveCustomVoiceProfile,
+                        onDeleteCustomVoiceProfile = container.equalizerController::deleteCustomVoiceProfile,
+                    )
+                }
+
+                if (showTranscriptSearchSheet) {
+                    EpisodeTranscriptSearchSheet(
+                        searchEngine = container.transcriptWordSearchEngine,
+                        currentEpisode = currentPlaybackEpisode,
+                        activeDocument = activeTranscriptDoc,
+                        initialSearchAllEpisodes = transcriptSearchAllEpisodes,
+                        initialQuery = transcriptSearchInitialQuery,
+                        searchHistory = userSettings.transcriptSearchHistory,
+                        onRecordSearchHistory = { q ->
+                            scope.launch { container.preferences.addTranscriptSearchHistory(q) }
+                        },
+                        onClearSearchHistory = {
+                            scope.launch { container.preferences.clearTranscriptSearchHistory() }
+                        },
+                        onSelectMatch = { match ->
+                            showTranscriptSearchSheet = false
+                            highlightedTranscriptSearchTerm = match.matchedQuery.takeIf { it.isNotBlank() }
+                            if (currentPlaybackEpisode?.id == match.episodeId) {
+                                container.playbackController.seekTo(match.startMs)
+                                container.playbackController.resume()
+                            } else {
+                                container.playbackController.openEpisodeAtPositionPreservingPlayState(
+                                    episodeId = match.episodeId,
+                                    targetPositionMs = match.startMs,
+                                )
+                                scope.launch {
+                                    kotlinx.coroutines.delay(250L)
+                                    container.playbackController.resume()
+                                }
+                            }
+                            openFullScreenLyricsRequestId += 1L
+                        },
+                        onImportTranscriptClick = currentPlaybackEpisode?.let { ep ->
+                            {
+                                pendingTranscriptEpisode = ep
+                                openTranscriptFileLauncher.launch(arrayOf("*/*"))
+                            }
+                        },
+                        onDismiss = { showTranscriptSearchSheet = false },
                     )
                 }
             }
@@ -1313,7 +1745,8 @@ class MainActivity : ComponentActivity() {
 
     private fun persistEditedArtworkCache(episodeId: String, tags: EditableAudioTags): String? {
         if (!tags.artworkModified || tags.removeArtwork || tags.artworkBytes == null) return null
-        return container.localMusicScanner.artworkResolver.validateAndCacheImageBytes(tags.artworkBytes)
+        return container.localMusicScanner.artworkResolver.saveUserCustomArtwork(episodeId, tags.artworkBytes)
+            ?: container.localMusicScanner.artworkResolver.validateAndCacheImageBytes(tags.artworkBytes)
     }
 
     private fun triggerMediaStoreScan() {
